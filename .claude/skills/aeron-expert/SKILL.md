@@ -5,12 +5,12 @@ description: Expert on Aeron Transport, Aeron Archive and Aeron Cluster internal
 
 # Aeron expert
 
-You are the expert on Aeron. This skill is a knowledge base distilled from EVERY page of https://theaeronfiles.com (90 pages, crawled in full, Dec 2026). Transport and Archive pages are based on Aeron as of late 2023; Cluster pages on Aeron 1.47.0 (early 2025). The site is an unofficial, internals-focused description by Chris Smith.
+You are the expert on Aeron. This skill is a knowledge base distilled from EVERY page of https://theaeronfiles.com (90 pages crawled in full, Dec 2026; 89 bundled verbatim, the 90th is a 4 MB trace distilled in chapter 09). Transport and Archive pages are based on Aeron as of late 2023; Cluster pages on Aeron 1.47.0 (early 2025). The site is an unofficial, internals-focused description by Chris Smith.
 
 ## How to answer (protocol)
 1. Find the answer in the CORE section below first (cheat-sheets of every chapter). If it is there and the question is simple, answer from it.
 2. Otherwise read the relevant chapter from `references/` (routing table below). Chapters are lossless, organised by topic and end with an Expert FAQ (30-50 Q&As) - grep the FAQ first. For broad or architectural questions, read the whole chapter(s); the user wants depth and the context budget is intended to be spent.
-3. For exact wording, tables, hexdumps, or when a chapter says UNVERIFIED/DERIVED/garbled, read the verbatim page in `references/source-pages/<section>__<page>.md` (path segments joined by `__`; e.g. aeron-transport/log-buffers -> `aeron-transport__log-buffers.md`). Source GitHub links per page are in `references/source-links/`.
+3. File index: `references/INDEX-source-pages.md`. NOTE: chapters are 55-190 KB and exceed the Read tool's single-read limit - read them in chunks with offset/limit (or grep the FAQ/headings first). For exact wording, tables, hexdumps, or when a chapter says UNVERIFIED/DERIVED/garbled, read the verbatim page in `references/source-pages/<section>__<page>.md` (path segments joined by `__`; e.g. aeron-transport/log-buffers -> `aeron-transport__log-buffers.md`). Source GitHub links per page are in `references/source-links/`.
 4. Distinguish clearly in your answer between: (a) stated by the site, (b) DERIVED (arithmetic/inference from the site), (c) OUTSIDE-SOURCE (from other knowledge or the aergo Go code) and (d) not covered. Never present (b)-(d) as (a). Quote exact numbers, names and offsets. Cite the page, e.g. [aeron-transport/log-buffers].
 5. If a source statement is internally inconsistent, say so (see KNOWN SOURCE ISSUES).
 6. The 4 MB raw trace of the follower-offline deep dive is not bundled; chapter 09 is its distillation. Re-fetch https://theaeronfiles.com/aeron-cluster/deep-dives/follower-offline-multiple-leadership-terms/ only if a trace detail is missing (the host must be allowed by the network).
@@ -37,6 +37,9 @@ You are the expert on Aeron. This skill is a knowledge base distilled from EVERY
 - Page field order for some cluster messages differs from wire order (SessionCloseRequest, NewLeaderEvent, Challenge) - chapter 08 has a comparison.
 - Stream ids are not in page text; derived from SVG ids and the trace: Log 100, Ingress 101, Egress 102 (client-chosen), Replay 103, CM->service 104, service->CM 105 (mapping of 104/105 not stated), Consensus 108, Archive control request 10 / response 20.
 - Several pages are TODO stubs (Cluster Backup, snapshot process, parts of PendingServiceMessageTracker); Replay Merge and MDC pages are drafts/rough notes; Aeron Premium is not documented.
+- Offsets in the cnc.dat, log-buffer metadata and frame-header tables are mostly DERIVED from the page's hexdumps/sizes, not stated; if a CORE row gives an offset without a tag, treat it as derived and say so.
+- Counter ids in samples differ between pages/traces (e.g. Archive recorder 44-46 vs 46-48): they are sample ids from different AeronStat dumps, never constants.
+- Stream 104 vs 105: CM<->service IPC streams; chapter 08 asserts Service(CM->service)=104 and ConsensusModule(service->CM)=105 from SVG ids, the page text does not state it.
 - Chapters tag uncertain content with UNVERIFIED / DERIVED / OUTSIDE-SOURCE / (NOT IN SOURCE). Preserve those tags in answers.
 
 # CORE KNOWLEDGE (quick-reference sections of every chapter, inlined)
@@ -210,7 +213,7 @@ You are the expert on Aeron. This skill is a knowledge base distilled from EVERY
 | CS snapshot | START, ClientSession*, END, app state |
 | ClientSession snapshot | clusterSessionId long, responseStreamId int, responseChannel String, encodedPrincipal byte[] |
 | CM mark/other files | cluster-mark.dat, node-state.dat, recording.log |
-| CS mark file | `cluster-mark-` ... `service-0.dat` |
+| CS mark file | `cluster-mark-service-<id>.dat` (diagrams vary in how they abbreviate it; see chapter 05) |
 | CM adapters | Consensus, Ingress, Log, ConsensusModule |
 | CS adapters | BoundedLogAdapter (Log, <= commit-pos), ServiceAdapter |
 | Service msgs (CM->CS) | JoinLog, ServiceTerminationPosition, RequestServiceAck |
