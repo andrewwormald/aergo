@@ -1,0 +1,15 @@
+ServiceAdapter  ->  https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/service/ServiceAdapter.java
+polls the ServiceAdapter  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L1112
+ClusteredServiceAgent.onJoinLog()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L428
+joinActiveLog()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L802
+ConsensusModuleProxy  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ConsensusModuleProxy.java#L146
+ClusteredServiceAgent.onServiceTerminationPosition()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L450
+reached the terminationPosition  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L1121
+ClusteredService.onTerminate()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredService.java#L118
+ClusterTerminationException  ->  https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusterTerminationException.java
+ConsensusModuleAgent.recoverFromBootstrapState()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L3711
+ClusteredServiceAgent.onRequestServiceAck()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L455
+reached the requestedAckPosition  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L1132
+ConsensusModuleAgent.onClusterMembersQuery()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1205
+ClusterControlAdapter  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterControlAdapter.java#L82
+ClusterControlAdapter  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterControlAdapter.java#L96

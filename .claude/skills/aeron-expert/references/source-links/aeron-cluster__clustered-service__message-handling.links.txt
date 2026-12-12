@@ -1,0 +1,7 @@
+BoundedLogAdapter  ->  https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/service/BoundedLogAdapter.java
+polls  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L242
+onSessionMessage()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L460
+onSessionMessage()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredService.java#L78
+ServiceAdapter  ->  https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/service/ServiceAdapter.java
+polls  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L237
+onJoinLog()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L428

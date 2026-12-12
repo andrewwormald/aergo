@@ -1,0 +1,3 @@
+Wikipedia  ->  https://en.wikipedia.org/wiki/State_machine_replication
+Raft Consensus Algorithm  ->  https://raft.github.io/
+mechanical sympathy  ->  https://mechanical-sympathy.blogspot.com/

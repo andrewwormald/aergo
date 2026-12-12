@@ -1,0 +1,3 @@
+C Media Driver  ->  https://github.com/aeron-io/aeron/wiki/C-Media-Driver-Operation
+threading mode  ->  https://github.com/aeron-io/aeron/wiki/Thread-Utilisation
+Aeron  ->  https://github.com/aeron-io/aeron/blob/master/aeron-client/src/main/java/io/aeron/Aeron.java

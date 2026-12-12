@@ -1,0 +1,7 @@
+Cluster Tutorial  ->  https://github.com/aeron-io/aeron/wiki/Cluster-Tutorial#424-consensus-module
+aeron-cluster-mark-codecs.xml  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/resources/cluster/aeron-cluster-mark-codecs.xml#L34
+DistinctErrorLog  ->  https://github.com/aeron-io/agrona/blob/master/agrona/src/main/java/org/agrona/concurrent/errors/DistinctErrorLog.java
+RecordingLog  ->  https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/RecordingLog.java
+NodeStateFile  ->  https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/NodeStateFile.java
+aeron-cluster-node-state-codecs.xml  ->  https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/resources/cluster/aeron-cluster-node-state-codecs.xml
+here  ->  https://github.com/aeron-io/aeron/wiki/Cluster-Tutorial#425-clustered-service-container

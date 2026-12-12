@@ -1,0 +1,2 @@
+unanimous candidate  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterMember.java#L1145
+quorum candidate  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterMember.java#L1175

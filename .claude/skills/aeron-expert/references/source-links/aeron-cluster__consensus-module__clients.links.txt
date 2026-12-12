@@ -1,0 +1,11 @@
+SESSION_TIMEOUT_DEFAULT_NS  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModule.java#L672
+ClusterSession  ->  https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/ClusterSession.java
+State  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterSession.java#L39
+ActionType  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterSession.java#L44
+sessions  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L128
+ConsensusModuleAgent.onSessionConnect()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L653
+maximum number  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModule.java#L660
+DefaultAuthenticator  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-client/src/main/java/io/aeron/security/DefaultAuthenticatorSupplier.java#L51
+processPendingSessions()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L2555
+Authenticator.onConnectedSession()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-client/src/main/java/io/aeron/security/Authenticator.java#L55
+ConsensusModuleAgent.onReplaySessionOpen()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1492

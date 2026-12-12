@@ -1,0 +1,8 @@
+ManyToOneRingBuffer  ->  https://github.com/aeron-io/agrona/blob/master/agrona/src/main/java/org/agrona/concurrent/ringbuffer/ManyToOneRingBuffer.java
+CncFileDescriptor  ->  https://github.com/aeron-io/aeron/blob/master/aeron-client/src/main/java/io/aeron/CncFileDescriptor.java
+BroadcastTransmitter  ->  https://github.com/aeron-io/agrona/blob/master/agrona/src/main/java/org/agrona/concurrent/broadcast/BroadcastTransmitter.java
+BroadcastReceiver  ->  https://github.com/aeron-io/agrona/blob/master/agrona/src/main/java/org/agrona/concurrent/broadcast/BroadcastReceiver.java
+Understanding Position  ->  https://aeron.io/docs/aeron/aeron-understanding-position/
+CountersReader  ->  https://github.com/aeron-io/agrona/blob/master/agrona/src/main/java/org/agrona/concurrent/status/CountersReader.java
+False Sharing  ->  https://mechanical-sympathy.blogspot.com/2011/07/false-sharing.html
+DistinctErrorLog  ->  https://github.com/aeron-io/agrona/blob/master/agrona/src/main/java/org/agrona/concurrent/errors/DistinctErrorLog.java

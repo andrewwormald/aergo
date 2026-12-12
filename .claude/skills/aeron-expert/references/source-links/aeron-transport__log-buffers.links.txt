@@ -1,0 +1,6 @@
+DATA frame  ->  https://github.com/aeron-io/aeron/wiki/Transport-Protocol-Specification#data-frame
+PAD frame  ->  https://github.com/aeron-io/aeron/wiki/Transport-Protocol-Specification#padding-frames
+FragmentHandler  ->  https://github.com/aeron-io/aeron/blob/master/aeron-client/src/main/java/io/aeron/logbuffer/FragmentHandler.java
+FragmentAssembler  ->  https://github.com/aeron-io/aeron/blob/master/aeron-client/src/main/java/io/aeron/FragmentAssembler.java
+Message Header  ->  https://github.com/aeron-io/aeron/wiki/Transport-Protocol-Specification#data-frame
+LogBufferDescriptor  ->  https://github.com/aeron-io/aeron/blob/master/aeron-client/src/main/java/io/aeron/logbuffer/LogBufferDescriptor.java
