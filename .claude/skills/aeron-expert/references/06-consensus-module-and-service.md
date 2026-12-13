@@ -1,18 +1,16 @@
-# Chapter 6 - Aeron Cluster: Consensus Module and Clustered Service
+# Chapter 06 - Aeron Cluster: Consensus Module and Clustered Service (verified against official source @1.47.0)
 
-Scope: the two per-member components of an Aeron Cluster node (Aeron 1.47.0 per the source site): the **Consensus Module** (ConsensusModule / ConsensusModuleAgent: Raft-style consensus, client sessions, log append, timers, authentication) and the **Clustered Service** (ClusteredServiceContainer / ClusteredServiceAgent: runs the application state machine from the Log). Elections themselves, the wire schema of each message, and the overall snapshot procedure are covered in other chapters; this chapter only records what the assigned pages say about them.
+Scope: the two per-member components of an Aeron Cluster node: the **Consensus Module** (`ConsensusModule` / `ConsensusModuleAgent`: Raft-style consensus, client sessions, log append, timers, authentication, snapshots, termination) and the **Clustered Service** (`ClusteredServiceContainer` / `ClusteredServiceAgent`: runs the application state machine from the Log). Elections (18 states), the wire schema of every message, and client-side `AeronCluster` are covered in chapters 07, 08 and 05; this chapter records the structure and behaviour of the CM and the service container, with all constants, codes, defaults and byte layouts needed to answer questions without other chapters.
 
-Source tags: `[src: aeron-cluster/<page>]` = page on theaeronfiles.com. GitHub links are given as `[gh: <Class>]` with URLs in the "Source index" at the end. Pinned-line links (1.47.0) are noted where the page links them.
+Evidence tags: `[official: <path>:<line> @1.47.0]` = official source at tag 1.47.0 (paths relative to `aeron-cluster/src/main/java/io/aeron/cluster/` unless stated; `CM` = `ConsensusModule.java`, `CMA` = `ConsensusModuleAgent.java`, `CSA` = `service/ClusteredServiceAgent.java`, `CSC` = `service/ClusteredServiceContainer.java`, `SBE` = `aeron-cluster/src/main/resources/cluster/aeron-cluster-codecs.xml`); `[wiki: Page#section]` = official wiki; `[site: ...]` = facts only from the unofficial site distillation (used sparingly); `[derived]` = arithmetic/inference shown; `[master: ...]` = how master (1.55.0-SNAPSHOT) differs. Cluster facts are as of **1.47.0** (SBE schema id 111, **version 12** at 1.47.0, 18 in master).
 
-Conventions: "CM" = Consensus Module, "CMA" = ConsensusModuleAgent, "CSA" = ClusteredServiceAgent, "CS" = Clustered Service. "ClusteredService" (one word) = the application interface implementation; "Clustered Service" = the whole component (app + Aeron support code) [src: aeron-cluster/clustered-service].
-
-Caveat on coverage: several things sometimes expected here (an `onRoleChange` / `onTerminate` callback, ServiceAck wire fields, CM `State` values other than ACTIVE, snapshot-taking procedure ordering across CM/services, byte offsets of the snapshot records) are **not described on the assigned pages**. Where relevant this is flagged `(NOT IN SOURCE)`. Page text mentions only the callbacks listed in section 12.
+Conventions: "CM" = Consensus Module, "CMA" = ConsensusModuleAgent, "CSA" = ClusteredServiceAgent, "CS" = Clustered Service component. `ClusteredService` (one word) = the application interface; "Clustered Service" = the whole component (application + Aeron support code).
 
 ---
 
 ## 1. Big picture
 
-A cluster member = Media Driver + Archive + Consensus Module + one or more Clustered Services (each its own container/agent/thread) [src: aeron-cluster/clustered-service].
+What this is: a cluster member = Media Driver + Archive + Consensus Module + one or more Clustered Services (each service its own container / agent / thread). The CM owns consensus and the Log; each CS consumes the committed Log and runs the application.
 
 ```
                           clients (Ingress -> any member; Egress <- leader)
@@ -23,102 +21,111 @@ A cluster member = Media Driver + Archive + Consensus Module + one or more Clust
    |   LogPublisher    ConsensusPublisher  EgressPublisher  ServiceProxy     |
    |   ClusterMember[] RecordingLog  NodeStateFile  ClusterMarkFile          |
    +-----|------------------------------------------^-----------------------+
-         | service stream (IPC pub)                 | consensus-module stream (IPC)
+         | service stream 104 (IPC pub)             | consensus-module stream 105 (IPC)
          | JoinLog, ServiceTerminationPosition,     | ScheduleTimer, CancelTimer, CloseSession,
-         | RequestServiceAck                        | ServiceAck, SessionMessageHeader (app->Log)
+         | RequestServiceAck, ClusterMembers*Resp   | ServiceAck, SessionMessageHeader (service->Log),
+         |                                          | ClusterMembersQuery (ClusterTool)
    +-----v------------------------------------------|-----------------------+
    |  Clustered Service (ClusteredServiceAgent)                              |
    |   ServiceAdapter  ConsensusModuleProxy  BoundedLogAdapter(Log sub, <=commit-pos)
    |   ClientSession(s) -> Egress Publication (leader only)  ClusteredService (your app)
    +-------------------------------------------------------------------------+
          ^
-         | Log (leader MDC Publication -> followers' Log Subscriptions; also recorded by Archive)
+         | Log (leader MDC Publication, stream 100 -> followers' Log Subscriptions; recorded by Archive on every member)
 ```
 
-Key design rules from the pages:
-- The Clustered Service takes **all input from the Log** (not directly from clients or from the CM service channel), so every service sees the same ordered stream [src: aeron-cluster/clustered-service/message-handling].
-- CM-to-service control messages (JoinLog, ServiceTerminationPosition, RequestServiceAck) are handled by the CSA and never reach the ClusteredService, so they are "not a second channel of inputs that could cause inconsistent state across the ClusteredServices" [src: aeron-cluster/clustered-service/message-handling].
-- The leader has the "official" clock; the timestamp it stamps on each Ingress message becomes the cluster time seen by all [src: aeron-cluster/consensus-module/message-handling].
+Key design rules:
+- The Clustered Service takes **all input from the Log** (not directly from clients and not from the CM->service channel), so every service sees the same ordered stream [site: clustered-service/message-handling].
+- CM-to-service control messages (JoinLog, ServiceTerminationPosition, RequestServiceAck) are handled by the CSA and never reach the `ClusteredService`; they are not a second input channel that could produce inconsistent state [official: service/ServiceAdapter.java:68-96 @1.47.0 - dispatch only to CSA methods].
+- The leader has the "official" clock: the timestamp it stamps on each Ingress message when appending to the Log is the cluster time every member and every replay sees [official: CMA.onIngressMessage -> `logPublisher.appendMessage(leadershipTermId, clusterSessionId, clusterClock.time(), ...)`].
+- Stream ids (defaults): Log 100, Ingress 101, Egress 102, Replay 103, CM->service ("service stream") 104, service->CM ("consensus module stream") 105, snapshot 106 on the service container and 107 as the CM's constant, Consensus 108 [official: CSC Configuration:250-292, CM:506 @1.47.0]. The CM<->service channel is IPC with `term-length=128k` (`aeron.cluster.control.channel` = `aeron:ipc?term-length=128k`).
+- Only the leader appends client ingress to the Log. Followers redirect session-connect requests and forward eligible authentication responses.
+
+### 1.1 How the service reads the Log (wiki cross-check)
+[wiki: Cluster-Component-Model#BoundedLogAdapter] says the service reads the same log "via a spy subscription" so data is never copied between CM and service. Verified in code with one refinement:
+- **Leader**: the CM publishes the Log on an MDC UDP publication with channel `aeron:udp?tags=<tag>|session-id=<logSessionId>|alias=log` and passes the services `localLogChannel = SPY_PREFIX + channel` (an `aeron-spy:` subscription on the leader's own publication) - or the plain IPC channel if the log is IPC [official: CMA:1654-1670 @1.47.0]. The service subscribes with `aeron.addSubscription(activeLog.channel, activeLog.streamId)` in `joinActiveLog` [official: CSA:802-813].
+- **Follower**: the CM passes the services the channel of its own Log Subscription (`logSubscription.channel()`), so the service's subscription resolves to the same driver Image (one copy of the term buffer per driver) [official: CMA.tryJoinLogAsFollower:1693-1721]. So "spy" is exact only on the leader; on followers it is a second subscription to the same channel/stream/session sharing the single Image. [derived from the two code paths]
 
 ---
 
 ## 2. Consensus Module: construction and startup
 
-What this is: the `ConsensusModule` class only configures/creates a `ConsensusModuleAgent` and holds a reference to the AgentRunner/AgentInvoker so it can close it on shutdown. All consensus work is in the Agrona Agent `ConsensusModuleAgent` [src: aeron-cluster/consensus-module] [gh: ConsensusModule] [gh: ConsensusModuleAgent].
+What this is: the `ConsensusModule` class only configures and creates a `ConsensusModuleAgent` and holds the `AgentRunner` or `AgentInvoker` so it can close it. All consensus work is in the Agrona Agent `ConsensusModuleAgent` [official: CM:235-275, CMA].
 
 ### 2.1 Configuration and Context
+
 | Item | Detail |
 |---|---|
-| `ConsensusModule.Configuration` | inner class: static methods reading System properties + defaults; "fairly chunky, at 1000+ lines" (1.47.0 L337) |
-| `ConsensusModule.Context` | inner class: programmable config object, "huge, 3000+ lines" (1.47.0 L1440). Defaults many values from Configuration; override in code before passing to ConsensusModule |
-| Other | little else in the class besides `launch(Context)` (L289) and the constructor (L235) |
+| `ConsensusModule.Configuration` | static methods reading System properties + defaults; 1000+ lines (CM:337) |
+| `ConsensusModule.Context` | programmable config object, 3000+ lines (CM:1440); defaults come from Configuration; override in code before passing to `launch` |
+| Other | `launch()` (CM:278), `launch(Context)` (CM:289), constructor (CM:235), `close()` (CM:328) |
 
 ### 2.2 `ConsensusModule.launch(Context)` (static)
-1. Passes Context to the ConsensusModule constructor, which **concludes** the Context.
-2. Passes the concluded Context to the `ConsensusModuleAgent` constructor.
-3. Checks whether the ConsensusModule created an **AgentRunner** (as opposed to an **AgentInvoker**). If AgentRunner, `launch` starts a thread for it.
-4. Returns the ConsensusModule.
+1. `new ConsensusModule(ctx)`: calls `ctx.conclude()`, then `new ConsensusModuleAgent(ctx)`.
+2. If `ctx.useAgentInvoker()` the module creates an **AgentInvoker** (the caller drives `doWork()` from another thread); otherwise an **AgentRunner** with `ctx.idleStrategy()`.
+3. `launch`: if there is a runner, `AgentRunner.startOnThread(runner, ctx.threadFactory())`; else `conductorInvoker.start()`.
+4. On any exception during construction the mark file is `signalFailedStart()`ed (version field set to -1, see 2.3 #1) and the context closed.
 
-The CM can thus be driven by an AgentRunner on its own thread, or an AgentInvoker from another thread. (The Clustered Service, in contrast, *always* uses an AgentRunner.) On shutdown, ConsensusModule closes the AgentRunner/Invoker which closes the agent. Diagram: `launch(Context)` -creates-> ConsensusModule; ConsensusModule -creates-> ConsensusModuleAgent from the concluded Context; AgentRunner -creates thread for-> calls `doWork()` [src: aeron-cluster/consensus-module].
+The Clustered Service, in contrast, **always** uses an `AgentRunner` [official: CSC:80-135].
 
-### 2.3 `Context.conclude()` (callable once)
-Builds and initialises objects for the agent (1.47.0 L1574):
+### 2.3 `Context.conclude()` (callable once, CM:1574; a second call throws `ConcurrentConcludeException`)
 
 | # | Object | Notes |
 |---|---|---|
-| 1 | `ClusterMarkFile` | create or open the CM's cluster mark file. If it exists and its timestamp was updated **within the last 10 seconds**, a CMA is already running on that cluster directory -> **exception**, CM creation stops |
-| 2 | `NodeStateFile` | create/open `node-state.dat` |
-| 3 | `RecordingLog` | create/open the recording log (`recording.log`), read into memory |
-| 4 | Aeron Transport client | connects to Media Driver. Context configures its **Client Conductor in invoker mode** - invoked by the CMA inside its duty cycle (no extra thread) |
-| 5 | Counters | "lots of Counters" including the **commit-pos** Counter the Clustered Service also uses |
-| 6 | `DutyCycleStallTracker`, `SnapshotDurationTracker` | update Counters if duty cycle not invoked frequently enough / snapshot takes too long |
-| 7 | Archive Context | config for the Archive client |
-| 8 | `LogPublisher` | publishes to the log, **only if the member becomes leader** |
-| 9 | `EgressPublisher` | stateless; encodes/sends messages to a ClusterSession (client session) |
-| 10 | conclude mark file | once running, CMA updates the mark-file timestamp **once per second**; written info includes `archiveStreamId`, `serviceStreamId`, `memberId`, `clusterId` |
+| 1 | `ClusterMarkFile` (`cluster-mark.dat`) | created/opened in `markFileDir` (property `aeron.cluster.mark.file.dir`, default = cluster dir). Passed `LIVENESS_TIMEOUT_MS = 10 x MARK_FILE_UPDATE_INTERVAL` = 10 000 ms: if an existing file's activity timestamp is newer than that, another agent is running on this directory -> exception. The mark file major version must match; the existing component type must equal (a BACKUP mark file may be opened by a CONSENSUS_MODULE); a version of -1 means the previous start failed [official: CSC:160-165, service/ClusterMarkFile.java:150-180] |
+| 2 | `NodeStateFile` (`node-state.dat`) | created/opened (min length 1 MiB, SBE-framed; holds the persisted candidate term; `candidateTermId` is migrated from the mark file if the node-state file has none) [official: NodeStateFile.java:76-113, CM conclude:~1690] |
+| 3 | `RecordingLog` (`recording.log`) | created/opened, read into memory |
+| 4 | Aeron Transport client | `Aeron.connect` with **`useConductorAgentInvoker(true)`**, `clientLock(NoOpLock.INSTANCE)`, `awaitingIdleStrategy(YieldingIdleStrategy)`, `subscriberErrorHandler(RethrowingErrorHandler)`, `clientName = agentRoleName`: the Client Conductor is invoked by the CMA inside its duty cycle (no extra thread) [official: CM:1715-1728] |
+| 5 | Counters | module state (type 200), control toggle (202), commit position (203), snapshot counter (205), election state (207), error count (212), client timeout count (213), invalid request count (214), max cycle time (216), cycle exceeded count (217), node control toggle (233), total snapshot duration (234/235), election count (238), leadership term id (239), standby snapshot counter (232) [official: aeron-client AeronCounters.java:251-493] |
+| 6 | `DutyCycleStallTracker`, `SnapshotDurationTracker`, total-snapshot tracker | update counters if the duty cycle is not invoked often enough (`aeron.cluster.cycle.threshold`, 1000 ms at 1.47.0; 100 ms master) or a snapshot takes too long |
+| 7 | Archive Context | cloned and connected by the CMA in `onStart` (kept for life) |
+| 8 | `LogPublisher` | created always; publication added only if the member becomes leader |
+| 9 | `EgressPublisher` | stateless; encodes/sends events to a ClusterSession's Egress |
+| 10 | conclude mark file | once running, the CMA updates the activity timestamp **once per second** (`MARK_FILE_UPDATE_INTERVAL_NS` = 1 s); header records `archiveStreamId`, `serviceStreamId`, `memberId`, `clusterId` |
 
-Diagram after conclude: Cluster.Context creates Archive.Context, EgressPublisher, LogPublisher, Transport Client (connected to cnc.dat with `<counters>`), ClusterMarkFile (`cluster-mark.dat`), RecordingLog (`recording.log`), NodeStateFile (`node-state.dat`) [src: aeron-cluster/consensus-module]. File names as drawn in the diagram: `cluster-mark.dat`, `recording.log`, `node-state.dat`.
+File names: `cluster-mark.dat` (CM, plus link file `cluster-mark.lnk` via `LINK_FILE_EXTENSION` when `markFileDir` differs), `recording.log`, `node-state.dat` [official: service/ClusterMarkFile.java:88-100, RecordingLog.java:621, NodeStateFile.java:76].
 
 ### 2.4 ConsensusModuleAgent constructor
-- populates itself from many Context values;
-- **initialises to the FOLLOWER role**;
-- reads the Cluster Member endpoint config for each member including itself into an array of `ClusterMember` objects;
-- creates Adapter objects for the **Consensus, Ingress, Log and ConsensusModule** streams (they decode inbound messages and turn them into CMA method calls);
-- creates **Subscriptions only for the Consensus and ConsensusModule streams** (Ingress/Log subscriptions come later, in the Election). No log buffers drawn for them because a Subscription's log buffer isn't created until a Publication connects;
-- creates a `ServiceProxy` for the Service output stream (CM -> Clustered Service);
-- creates an **IPC Publication for the Service stream** (a Publication, so it creates a log buffer);
+- populates itself from many Context values (including `idleStrategy = ctx.idleStrategy()` - a **separate** IdleStrategy instance used for blocking waits such as snapshot/ack waits, distinct from the runner's);
+- **initialises its role to FOLLOWER**;
+- builds an array of `ClusterMember` objects from the members string (including itself);
+- creates Adapter objects for the **Consensus, Ingress, Log and ConsensusModule** streams;
+- creates **Subscriptions only for the Consensus and ConsensusModule streams** (Ingress/Log subscriptions come later in the Election);
+- creates a `ServiceProxy` and an **IPC Publication for the Service stream** (104);
 - creates a `PendingServiceMessageTracker` **per Clustered Service**;
-- creates a `ConsensusPublisher` (stateless; encodes/sends to a ConsensusPublication).
-After construction AgentRunner/Invoker calls `onStart()` once, then `doWork()` repeatedly [src: aeron-cluster/consensus-module].
+- creates a `ConsensusPublisher` (stateless).
+After construction the AgentRunner/Invoker calls `onStart()` once, then `doWork()` repeatedly.
 
-### 2.5 `ConsensusModuleAgent.onStart()` (1.47.0 L278), step by step
-1. **Connect to Aeron Archive.** Connecting creates the Control Request log buffer; when the Archive connects back, that creates the Control Response log buffer.
-2. **Replicate standby snapshots** (an *Aeron Premium* feature): latest snapshot on a standby node is replicated to the local node's Archive so it can be loaded.
-3. Ask `RecordingLog` for a **RecoveryPlan** (log recording id, which snapshot if any), using Archive info.
-4. Create the temporary **RecoveryState Counter** passing recovery info (snapshot Recording ids) to the Clustered Service(s).
-5. While it exists: if RecoveryPlan has snapshot info, CMA **loads its own snapshot**, then sets the **CommitPosition counter to the snapshot logPosition**; with no snapshot the counter is **zero** ("this is where the log needs to be processed from").
-6. CMA **waits for ServiceAck from the Clustered Service(s)** saying each reached the CommitPosition (i.e. loaded its snapshot, if any).
-7. Create a **Consensus Publication for each ClusterMember other than itself** (owned by the ClusterMember, passed to ConsensusPublisher to encode/send).
-8. Create an **Election** object with info from the RecoveryPlan.
-9. Change state to **`ConsensusModule.State.ACTIVE`**.
-
-The CM still has not participated in an Election; the Election adds Subscriptions/Publications for the remaining Adapters/Publishers. While an Election object exists, the duty cycle delegates to it; once complete the CMA discards it and sets field `election` to null. By end of Election: every member has an **Ingress Subscription** (IngressAdapter); followers have a **Log Subscription** (LogAdapter); the leader has an **MDC Publication** (LogPublisher). When a client connects, the member creates an **Egress Publication** for the EgressPublisher [src: aeron-cluster/consensus-module].
-
-(Only `ConsensusModule.State.ACTIVE` is named on the assigned pages; other State values: `(NOT IN SOURCE)`. The leader/follower/candidate role is a separate concept; the page mentions "follower or candidate" and "leader" roles. Role is initialised FOLLOWER.)
+### 2.5 `ConsensusModuleAgent.onStart()` (CMA:278-337 @1.47.0), exact order
+1. `archive = AeronArchive.connect(ctx.archiveContext().clone())` and create the `RecordingSignalPoller` (connecting creates the control-request log buffer; the Archive's reply creates the control-response log buffer).
+2. `recordingLog.findLastTermRecordingId()`; if found, `archive.tryStopRecordingByIdentity(...)` (stop a stale last-term recording left by a previous run).
+3. Without a bootstrap state, invokes replicateStandbySnapshotsForStartup when configured and recovers from the snapshot/log plan. Creates RecoveryState, loads the CM snapshot if available, then waits for every service to acknowledge the recovery position. If a bootstrap state was supplied, it calls recoverFromBootstrapState instead. [official: ConsensusModuleAgent.java:296–308 @1.47.0]
+4. `ClusterMember.addConsensusPublications(...)`: a Consensus Publication for each member other than itself (channel `aeron.cluster.consensus.channel`, stream 108).
+5. `logNewElection(..., "node started")`; `new Election(isNodeStartup = true, ...)` and one `election.doWork(...)` call.
+6. `state(ConsensusModule.State.ACTIVE)` - **after** the Election object exists and has run once; it has not yet won anything.
+7. Optional: if a `ConsensusModuleExtension` is configured, connect a second Archive client (`extensionArchive`); register the unavailable-counter handler; update the stall tracker.
+While an `Election` object exists, `doWork()` delegates to it; when it completes the CMA nulls `election`. By the end of the first Election: every member has an **Ingress Subscription**; followers have a **Log Subscription**; the leader has the **MDC Log Publication**. When a client connects the CM creates an **Egress Publication** for it.
 
 ### 2.6 Final structure (after Election and client connections)
-- Election object gone; RecoveryPlan stays but is rarely used.
-- Each member has a Consensus connection from each other member -> a consensus log buffer each.
-- Every member subscribes to Ingress (Ingress Subscription).
-- Client connected to leader -> a ClusterSession, an Ingress log buffer for the connection, an Egress Publication and Egress log buffer.
-- Leader has a Log Publication and a **single Log log buffer** (Multi-Destination Cast sends one buffer to many followers).
-- The Clustered Service created a Publication on the ConsensusModule stream -> a log buffer for the CM's ConsensusModule Subscription.
-- Followers have a Log Subscription with a Log log buffer.
-- Leader owns a LogAdapter but does **not** use it (it doesn't subscribe to the Log); follower uses its LogAdapter on the Log Subscription [src: aeron-cluster/consensus-module].
+- Election object gone; RecoveryPlan stays (rarely used).
+- Each member has a Consensus Publication to each other member and a Consensus Subscription (one stream, many publishers).
+- Every member subscribes to Ingress.
+- Client connected to the leader: a ClusterSession, an Ingress image/log buffer, an Egress Publication and its log buffer.
+- Leader: one Log Publication and a **single Log log buffer** (Multi-Destination Cast sends one buffer to many followers).
+- Each Clustered Service holds a Publication on the ConsensusModule stream (-> a log buffer for the CM's ConsensusModule Subscription).
+- Followers: a Log Subscription with a Log log buffer. The leader owns a `LogAdapter` but does **not** use it for the live log (it does not subscribe to its own Log) - it is used only when the leader replays a Log Recording in an Election.
 
-Diagram labels (final structure): `<counters>`, `cnc.dat`, ClusterSession (ingress/egress/log/consensus), Archive Client (ctrl-request Publication, ctrl-response Subscription), Consensus Publications, Ingress Subscription, Consensus Subscription, Consensus Module Subscription, ConsensusModuleAdapter, ConsensusAdapter, IngressAdapter, LogAdapter, ServiceProxy, ConsensusPublisher, Service Publication, ClusterMember, PendingServiceMessageTracker, EgressPublisher, LogPublisher, Transport Client, ClusterMarkFile, RecordingLog, NodeStateFile.
+### 2.7 Thread model and idle strategies
 
----
+| Component | Thread | Idle strategy |
+|---|---|---|
+| CM agent | its own `AgentRunner` thread, or an `AgentInvoker` if `ctx.useAgentInvoker()` | `ctx.idleStrategy()`; if no supplier set, **`ClusteredServiceContainer.Configuration.idleStrategySupplier(null)`** i.e. system property `aeron.cluster.idle.strategy`, default `org.agrona.concurrent.BackoffIdleStrategy` [official: CM:1907-1910, CSC:521-551] |
+| CM Aeron client conductor | the CMA thread (invoker mode) | n/a |
+| Clustered Service agent | always an `AgentRunner` thread | `ctx.idleStrategy()`, same property `aeron.cluster.idle.strategy`, default BackoffIdleStrategy [official: CSC:805-807] |
+| CS Aeron client conductor | its **own** AgentRunner thread by default (not invoker mode) | the Aeron client's default |
+- The shared property `aeron.cluster.idle.strategy` therefore configures **both** CM and CS (one property, both read it through `ClusteredServiceContainer.Configuration.idleStrategySupplier`); to give them different strategies set `Context.idleStrategySupplier(...)` in code.
+- The default `BackoffIdleStrategy` parameters are the driver's `IDLE_MAX_SPINS` 10, `IDLE_MAX_YIELDS` 20, `IDLE_MIN_PARK_NS` 1000 (1 us), `IDLE_MAX_PARK_NS` 1 ms: 10 spins, 20 yields, then park 1 us doubling up to 1 ms [official: aeron-driver Configuration.java:443-460, agentIdleStrategy:1877-1912 @1.47.0]. Accepted names/aliases include noop, busyspin, yield, sleep-ns, sleep-ms, backoff, controllable, or a fully-qualified class name with a no-arg constructor.
+- `ClusteredService` code reaches the service's idle strategy via `Cluster.idleStrategy()`, which returns the **agent itself**: `idle()`/`idle(int)` there also runs the agent's `doIdleWork` (clock tick, Aeron invoker, background work) so busy loops inside callbacks keep the service alive [official: CSA:386-406; wiki: Cluster-Tutorial "use the Cluster's IdleStrategy::idle inside busy loops"].
 
 ## 3. Core CM data structures
 
@@ -135,7 +142,7 @@ Calculations across the set: candidate decides Election win with `isUnanimousLea
 ### 3.2 PendingServiceMessageTracker (one per ClusteredService) [gh: PendingServiceMessageTracker]
 - A ClusteredService can ask the CM to append a message to the Log while processing a Log message (or on a timer): via `offer()` / `tryClaim()` on the `Cluster` interface (L316 / L379; implemented by the CSA). CSA sends it to the CMA via the **ConsensusModule IPC stream**; CMA appends to the end of the Log; it goes through the same consensus process as client Ingress messages. With multiple ClusteredServices this can be used for inter-service communication.
 - Edge case: a message may be appended and a Snapshot taken **before the message is Committed**, losing the uncommitted message. So messages from the ConsensusModule stream are held in the tracker until Committed, and the trackers are **included in the CM snapshot**.
-- Page "todo" notes: details of the tracker and of `sweepUncommittedEntriesTo()` (1.47.0 ConsensusModuleAgent L3164) were not written up on the source pages [src: aeron-cluster/consensus-module/state-and-snapshots].
+- On commit, `sweepUncommittedEntriesTo` drops service messages, timer events and closed sessions whose append positions were committed. Losing leadership restores the uncommitted state as described below.
 
 ### 3.3 RecoveryPlan [gh: RecordingLog @1.47.0 L546]
 Built by `RecordingLog`; `recording.log` records what the CM has stored in each Archive Recording (one Recording for the Log, others for Snapshots). RecordingLog finds the latest Snapshot and merges Log and Snapshot info with the Archive Catalog (`archive.catalog`). A Snapshot is **more than one Recording** (CM snapshot is separate from each service's snapshot); the plan's `List<Snapshot>` lists the per-component Recordings of the latest snapshot. As of 1.47.0:
@@ -178,6 +185,7 @@ Temporary Counter created by the CMA (in `onStart()`) to pass recovery info to t
 The CS waits for this counter to exist, and for the commit-pos counter (created when the CM concludes its Context) [src: aeron-cluster/clustered-service].
 
 ### 3.5 CM files
+
 | File | Class | Purpose |
 |---|---|---|
 | `cluster-mark.dat` (CM) | ClusterMarkFile | liveness timestamp (1 s update; 10 s staleness check), records archiveStreamId, serviceStreamId, memberId, clusterId |
@@ -203,15 +211,15 @@ What this is: each inbound stream has an Adapter that only *decodes fields and c
 | | TerminationPosition, TerminationAck | termination |
 | | BackupQuery (from ClusterBackupAgent), ChallengeResponse (from ClusterBackupAgent) | backup sessions |
 | | HeartbeatRequest (from Cluster Standby), StandbySnapshot (Cluster Standby) | standby |
-| ignored (in schema, dynamic join removed in 1.41.0, "Deprecate cluster dynamic join feature", replaced by premium offering, PR #1519) | SnapshotRecordingQuery, AddPassiveMember, ClusterMembersChange, SnapshotRecordings, JoinCluster | ignored |
+| | Legacy membership templates | Dynamic join was deprecated in 1.41.0. The remaining Java APIs were removed in 1.47.0. See chapter 08 for the legacy templates. |
 | **IngressAdapter** (Ingress Subscription; ALL members poll it) [gh: IngressAdapter] | SessionMessageHeader | `onIngressMessage()`: **ignored by follower**. Leader: look up ClusterSession by `clusterSessionId`, check it is OPEN (not closing), read cluster clock, publish **same type SessionMessageHeader to the Log** via LogPublisher copying all values but **`timestamp` = current cluster time (Ingress `timestamp` ignored)** |
-| | SessionConnectRequest | `onSessionConnect()` (see section 6). Only message processed on a follower (-> redirect) |
+| | SessionConnectRequest | `onSessionConnect()` (see section 6). A follower redirects the client. |
 | | SessionCloseRequest | closes session |
 | | SessionKeepAlive | updates lastActivityTimestamp |
 | | ChallengeResponse | `Authenticator.onChallengeResponse()` |
 | | AdminRequest | response returned on session Egress (e.g. snapshot request; AdminResponse) |
 | **LogAdapter** (follower live Log Subscription, or a Log Recording replay / replication buffer; **not used on leader for live log**) [gh: LogAdapter] | SessionMessageHeader | `onReplaySessionMessage()` (all handlers prefixed `onReplay`) |
-| | TimerEvent | `onReplay...` (name not stated) |
+| | TimerEvent | `onReplayTimerEvent` updates the timer state on log replay. |
 | | SessionOpenEvent | `onReplaySessionOpen()` (L1492): creates a ClusterSession in `sessions` (no Egress connect) |
 | | SessionCloseEvent | removes ClusterSession |
 | | ClusterActionRequest | replay action |
@@ -242,6 +250,8 @@ Underlying buffer can be follower's Log Image or a replication log buffer.
 
 ## 5. Consensus Module duty cycle
 
+[official: ConsensusModuleAgent.java:342–377,2276–2403,3066–3081 @1.47.0] Priority work alternates between election and steady-state consensus. The 10 ms slow tick is the interval when no slow-tick work was done; productive work sets the next deadline to `nowNs + 1`. Heartbeat and resource timers have their own limits.
+
 What this is: `ConsensusModuleAgent.doWork()` (1.47.0 L342). Called repeatedly by the AgentRunner after `onStart()` [src: aeron-cluster/consensus-module/duty-cycle].
 
 ### 5.1 doWork() steps in order
@@ -268,7 +278,7 @@ Then diverges by role.
 8. Process `pendingUserSessions` (CLIENT sessions).
 9. Process `pendingBackupSessions` (non-CLIENT sessions).
 10. Check all current CLIENT ClusterSessions: close if timed out (last activity > **10 s**, property `aeron.cluster.session.timeout`); retry SessionEvent if a new session hasn't yet successfully sent one on Egress; retry a pending NewLeaderEvent on Egress.
-11. Check for an **active quorum of followers**: a follower is active if it sent an AppendPosition message within the last **10 s** (`aeron.cluster.leader.heartbeat.timeout`). No active quorum -> start an Election with reason **"inactive follower quorum"**.
+11. Check for an active quorum, counting the leader and each follower with a recent AppendPosition. If fewer than a strict majority remain active within the leader heartbeat timeout (10 s default), enter a new election.
 
 **Follower only:**
 7'. Process pending ClusterSessions with ActionType BACKUP, HEARTBEAT, STANDBY_SNAPSHOT.
@@ -277,27 +287,28 @@ Then diverges by role.
 8'. If no message from the leader for **10 s** (`aeron.cluster.leader.heartbeat.timeout`), enter an Election with reason **"leader heartbeat timeout"**.
 
 **All roles, last:**
-9'. Check the **Node control toggle Counter** (like the Cluster control toggle but runnable on any node; currently used only to replicate standby snapshots - Aeron Premium).
+9'. Check the **Node control toggle Counter** (like the Cluster control toggle but runnable on any node; currently used for the local standby snapshot replication action).
 
 ### 5.3 consensusWork()
 **Leader:**
 1. Check **TimerService** for expired timers; for each, append a **TimerEvent** to the Log (so it goes through consensus and is processed at the same position relative to other messages on every member).
 2. Poll **PendingServiceMessageTracker** (service-originated Log messages).
 3. Poll **IngressAdapter** (polls each Ingress log buffer; client app messages wrapped in SessionMessageHeader -> `onIngressMessage()` which appends to the Log via LogPublisher with the current cluster time; other messages e.g. SessionConnectRequest -> `onSessionConnect()`).
-4. Read the **AppendPosition Counter** (how much of the Log the Archive has written to disk); set logPosition on own ClusterMember; recompute quorum position (can change if leader's Archive is slower than a follower's, or in a single-node cluster). If commit position changed, **or after 200 ms**, send the quorum position to followers in a **CommitPosition** message. Then **sweep uncommitted entries** up to the commit position (`sweepUncommittedEntriesTo()`).
+4. Read the Archive recording position and update the local member’s position. Limit the quorum position to the local position, publish CommitPosition on progress or at the heartbeat interval, then sweep committed entries from pending state.
 
 **Follower:**
-1. Poll **LogAdapter** up to `notifiedCommitPosition` (L1063; from the leader's last CommitPosition message) - processes SessionOpenEvent etc. to maintain its ClusterSession list.
-2. Then advance its **commit-pos Counter** to the new Log position (= `notifiedCommitPosition`), letting the Clustered Service process the Log up to that same position, *after* the CM.
-3. Poll **IngressAdapter** even as follower (clients may connect to a follower while seeking the leader). The CMA checks it's leader before processing; the only message processed on a follower is SessionConnectRequest -> adds ClusterSession to `redirectUserSessions`.
+1. The follower polls LogAdapter up to the minimum of the leader-notified commit position and the local Archive append/recording-stop position. It applies entries such as SessionOpenEvent to the CM state.
+2. It advances its commit counter to the position reached by LogAdapter. The service reads no further than this locally applied position.
+3. Poll IngressAdapter as a follower to redirect client connection requests and forward ChallengeResponse.
 4. Read its **AppendPosition Counter**; if changed, **or if no AppendPosition message sent to the leader for 200 ms**, send the value to the leader in an AppendPosition message.
 
 **All roles, finally:** poll the **ConsensusModuleAdapter** (messages from Clustered Service(s); service-originated Log messages go into the service's PendingServiceMessageTracker).
 
 ### 5.4 Timers/timeouts in the CM (summary)
+
 | Timer | Value | Property / constant | Role |
 |---|---|---|---|
-| slow tick work | every 10 ms | - | all |
+| CM slow tick | 10 ms idle cadence; eligible again on the next cycle after productive work | ConsensusModuleAgent | all |
 | mark file timestamp update | every 1 s | - | all |
 | mark file "already running" check | timestamp updated within last 10 s => exception | - | startup |
 | client session inactivity | 10 s | `aeron.cluster.session.timeout`; `SESSION_TIMEOUT_DEFAULT_NS` (ConsensusModule L672) | leader |
@@ -321,7 +332,7 @@ doWork():
   consensusAdapter.poll
   election != null ? election.doWork() : consensusWork():
      LEADER:   timers->TimerEvent on Log; pendingServiceMessages; ingress.poll; AppendPosition->quorum->CommitPosition (chg or 200ms); sweep
-     FOLLOWER: log.poll(<=notifiedCommitPosition); commit-pos=that; ingress.poll(redirect); AppendPosition msg (chg or 200ms)
+     FOLLOWER: log.poll(<=min(notifiedCommitPosition, appendPosition)); commit-pos=adapter position; ingress.poll(redirect); AppendPosition msg (chg or 200ms)
      ALL:      consensusModuleAdapter.poll
 ```
 
@@ -332,6 +343,7 @@ doWork():
 What this is: a client sends SessionConnectRequest on Ingress to any member; the CM connects back on Egress. Only the leader creates real sessions; followers redirect. The CM represents a session as a `ClusterSession`; the Clustered Services as a `ClientSession`; followers' CMs also hold ClusterSessions (built from SessionOpenEvent) so they can take over [src: aeron-cluster/consensus-module/clients] [gh: ClusterSession].
 
 ### 6.1 Who sends what on Egress
+
 | Component | Messages |
 |---|---|
 | Consensus Module | `SessionEvent` (codes: **OK** (connected), **CLOSED**, **ERROR**, **REDIRECT**); `NewLeaderEvent` (sent by new leader after an election, to switch the client's Ingress); `Challenge` (extra authentication); `AdminResponse` (reply to snapshot request on a short-lived connection); `BackupResponse` (reply to backup request on a short-lived connection) |
@@ -354,13 +366,15 @@ Main `sessions` list (CMA field, L128) holds only CLIENT sessions. Tools (Cluste
 - slow tick work checks timeouts and progresses closing sessions.
 
 ### 6.4 Connection establishment step by step
+
+[official: ConsensusModuleAgent.java:653–706,803–841 @1.47.0] Client compatibility compares the semantic **major** version. Admission counts both pending and active client sessions against the limit. Invalid version and capacity failures return ERROR. An authenticator rejection sends AUTHENTICATION_REJECTED. A follower can pass the challenge response to the leader over the consensus stream.
 **Step A - IngressAdapter poll -> `ConsensusModuleAgent.onSessionConnect()` (L653):**
 1. Create a ClusterSession; assign a `clusterSessionId` **only if leader** (followers keep it only long enough to REDIRECT and must not assign ids that might conflict with the leader's).
 2. ClusterSession holds the Egress channel and streamId from the SessionConnectRequest; the CMA asks it to **start async creation of the Egress Publication**.
 3. Follower: add to `redirectUserSessions`.
-4. Leader: if the client version in SessionConnectRequest is not compatible with CM version, **or** the CMA already has the "maximum number" of ClusterSessions (config at ConsensusModule L660), attach an error message and add to `rejectedUserSessions`. Otherwise notify the Authenticator (`onConnectRequest`) and add to `pendingUserSessions`.
+4. The leader rejects an incompatible client major version or a connection beyond the session limit, which counts pending and open sessions. Otherwise it invokes the authenticator.
 
-**Step B - slow tick work (every 10 ms):**
+**Step B — pending sessions on the slow tick:**
 1. Invoke the Transport Client (progresses async Egress Publication creation).
 2. `redirectUserSessions`: once Egress connected, send REDIRECT SessionEvent, close Egress, remove and discard. `rejectedUserSessions`: same with ERROR SessionEvent.
 3. `pendingUserSessions` in `processPendingSessions()` (L2555): when Egress has connected, move session to **CONNECTED** and call `Authenticator.onConnectedSession()` (L55 in Authenticator). The DefaultAuthenticator moves it to **AUTHENTICATED** at once.
@@ -384,10 +398,10 @@ Result: redirected/rejected sessions dealt with; successful ones are in `session
  OPEN --close request / timeout / service CloseSession--> CLOSING --SessionCloseEvent on Log--> CLOSED
  INVALID: listed in enum (meaning not described on the page)
 ```
-(Transitions INIT->CONNECTING, REJECTED handling, INVALID semantics are (UNVERIFIED) - the page lists the enum and describes only CONNECTED, CHALLENGED, AUTHENTICATED, OPEN, CLOSING.)
+INIT, CONNECTING and CONNECTED check for the response publication. Once connected, they call the authenticator’s `onConnectedSession` repeatedly until it moves to another state. CHALLENGED calls `onChallengedSession`. A failed publication can put the session into INVALID, which is removed and closed. REJECTED moves to the rejection queue. Pending timeout checking applies after INIT. [official: ConsensusModuleAgent.java:2562–2600 @1.47.0]
 
 ### 6.7 Close flows
-- **Service-initiated close:** ClusteredService asks to close a ClientSession (page lists "close a ClientSession" as a Cluster operation; method name NOT IN SOURCE) -> CSA sends **CloseSession** to CM -> `onServiceCloseSession()` (L1367) ignored by followers; leader marks session **closing**, publishes **SessionCloseEvent** on the Log, publishes **SessionEvent (EventCode CLOSED)** on Egress -> every CSA gets SessionCloseEvent -> CSA `onSessionClose()` (L513) removes ClientSession from `sessions`, closes its Egress Publication, calls `ClusteredService.onSessionClose(session, timestamp, closeReason)` [src: aeron-cluster/clustered-service/clients].
+- **Service-initiated close:** ClusteredService asks to close a ClientSession via `Cluster.closeClientSession(long clusterSessionId)` or `ClientSession.close()` -> CSA sends **CloseSession** to CM -> `onServiceCloseSession()` (L1367) ignored by followers; leader marks session **closing**, publishes **SessionCloseEvent** on the Log, publishes **SessionEvent (EventCode CLOSED)** on Egress -> every CSA gets SessionCloseEvent -> CSA `onSessionClose()` (L513) removes ClientSession from `sessions`, closes its Egress Publication, calls `ClusteredService.onSessionClose(session, timestamp, closeReason)` [src: aeron-cluster/clustered-service/clients].
 - **Timeout:** leader slow tick closes sessions with last activity > 10 s.
 - **After restart from snapshot:** session timeout marker (-1) makes leader close them (section 9.3).
 
@@ -430,7 +444,7 @@ public interface SessionProxy
 
 ### 7.3 Workflow
 1. **Connect:** CMA gets SessionConnectRequest on Ingress -> `Authenticator.onConnectRequest(sessionId, encodedCredentials, nowMs)`. No SessionProxy yet (Egress not connected) so it cannot challenge/authenticate/reject; the Authenticator should store the credentials keyed by sessionId.
-2. **Slow tick (10 ms):** CMA checks whether the session's Egress is connected. Once so, depending on the session state it calls `onConnectedSession()` (first; with SessionProxy) or `onChallengedSession()`.
+2. **Slow tick (10 ms when idle):** CMA checks whether the session's Egress is connected. Once so, depending on the session state it calls `onConnectedSession()` (first; with SessionProxy) or `onChallengedSession()`.
    - In `onConnectedSession()` the Authenticator may authenticate with stored credentials, or call `challenge()`: ClusterSessionProxy -> EgressPublisher `sendChallenge()` -> sets ClusterSession state **CHALLENGED**.
    - While CHALLENGED, slow tick calls `onChallengedSession()` repeatedly, giving the Authenticator a chance to **time out the challenge and reject** the session.
 3. **ChallengeResponse:** client replies on Ingress -> `onChallengeResponse()` (no SessionProxy passed). Authenticator stores its decision; the *next* `onChallengedSession()` call then calls `authenticate()` or `reject()` on the SessionProxy.
@@ -459,7 +473,7 @@ Note: the `encodedPrincipal` passed to `authenticate()` is what later appears in
 3. Leader looks up ClusterSession by `clusterSessionId`; requires state OPEN; updates last activity.
 4. Reads cluster clock; LogPublisher publishes a SessionMessageHeader to the Log (MDC Publication, one log buffer for all followers) with the **timestamp overwritten by the leader's current time**. This timestamp is the cluster time delivered to `onSessionMessage(..., timestamp, ...)` on every member and on replay.
 5. Archive records the Log; each member's AppendPosition counter advances as Archive writes to disk. Followers send AppendPosition messages (on change or every 200 ms).
-6. Leader computes quorum position from ClusterMember logPositions; sends CommitPosition (on change or every 200 ms); leader sets commit-pos counter; followers set commit-pos to `notifiedCommitPosition` after polling their LogAdapter up to it.
+6. The leader commits the minimum of its own recorded append position and the quorum position. It publishes CommitPosition on progress or at the heartbeat interval (200 ms default). Followers set the local counter to the position their log adapter reaches under the commit and append bounds. The leader sweeps committed entries from the pending collections.
 7. Each Clustered Service BoundedLogAdapter polls its Log subscription **only up to commit-pos** and calls `onSessionMessage()`.
 So the service only ever sees messages that are Raft-committed [src: consensus-module/duty-cycle, message-handling; clustered-service/message-handling].
 
@@ -469,22 +483,27 @@ Other Log entries published by the CM: SessionOpenEvent, SessionCloseEvent, Time
 
 ## 9. Consensus Module state and snapshots
 
+[official: ConsensusModuleAgent.java:2226–2262,3118–3175,3272–3426; ConsensusModuleSnapshotTaker.java @1.47.0] On replay, an open session loaded from a snapshot has its activity time unset. At startup the CM puts open sessions into CLOSING with reason TIMEOUT and writes the close to the log when it can. In a running election it reconnects open sessions after leadership is established and sends NewLeaderEvent. Taking a snapshot in a running cluster refreshes session activity. After all services acknowledge the snapshot recording, the CM completes its own recording and stores service entries in descending service-id order, then the CM entry (−1).
+
+A committed internal service message advances the last logged service session id and releases queue space. The leader drops committed uncommitted-timer and closed-session entries. On rollback it reschedules the uncommitted timers (deadline zero), resets pending-message appender state and restores uncommitted closed sessions as CLOSING. Followers sweep the pending queue for the service identified by the synthetic (negative) session id as they replay committed messages.
+
 What this is: besides the application state, the CM keeps a small state set that is written to its own snapshot (a separate Archive Recording) whenever the Clustered Service is snapshotted. `ConsensusModuleSnapshotTaker` writes; `ConsensusModuleSnapshotAdapter` loads [src: aeron-cluster/consensus-module/state-and-snapshots] [gh: ConsensusModuleSnapshotTaker] [gh: ConsensusModuleSnapshotAdapter].
 
 ### 9.1 Snapshot outline (order)
 ```
 ConsensusModuleSnapshot {
-    SnapshotMarker (START)
+    SnapshotMarker (BEGIN)
     ConsensusModule          // some of its state
     ClusterSession           // one for each cluster session
     Timer                    // one for each timer in the TimerService
-    PendingMessageTracker    // one per ClusteredService
+    PendingMessageTracker    // one per service, followed by that tracker’s pending messages
     SnapshotMarker (END)     // same content as the start marker
 }
 ```
 
 ### 9.2 Records
 **SnapshotMarker** (shared by CM and service snapshots)
+
 | field | type | meaning |
 |---|---|---|
 | typeId | long | **1 for Consensus Module** (2 for a Clustered Service) |
@@ -496,14 +515,16 @@ ConsensusModuleSnapshot {
 | appVersion | int | application version; semantic version, default 0.0.1 encoded into an int; app may set it **in the ConsensusModule** (Context) |
 
 **ConsensusModule** (L2175 linked)
+
 | field | type | meaning |
 |---|---|---|
 | nextSessionId | long | clusterSessionId to assign to the next new ClusterSession |
-| nextServiceSessionId | long | (not explained; page: "todo") |
-| logServiceSessionId | long | (not explained) |
-| pendingMessageCapacity | int | capacity of a container |
+| nextServiceSessionId | long | Next id from the service’s negative synthetic session-id range; legacy CM record copies tracker 0. |
+| logServiceSessionId | long | Last committed synthetic message id from tracker 0. |
+| pendingMessageCapacity | int | The tracker 0 pending messages size stored in this legacy field. |
 
 **ClusterSession** (only sessions OPEN or CLOSING; temporary tool sessions not included since not in `sessions`; link L3407 "used for the snapshot")
+
 | field | type | meaning |
 |---|---|---|
 | clusterSessionId | long | this session's id |
@@ -515,6 +536,7 @@ ConsensusModuleSnapshot {
 | responseChannel | String | Egress channel |
 
 **Timer**
+
 | field | type | meaning |
 |---|---|---|
 | correlationId | long | timer id provided by the application |
@@ -523,13 +545,14 @@ ConsensusModuleSnapshot {
 Timers are written so they can be recreated after restart; **timers that expire while the cluster is not running fire when it next starts**. A service creates a timer by sending ScheduleTimer to its CM, which adds it to its TimerService.
 
 **PendingMessageTracker** (one per ClusteredService)
+
 | field | type |
 |---|---|
 | nextServiceSessionId | long |
 | logServiceSessionId | long |
 | pendingMessageCapacity | int |
 | serviceId | int |
-(Semantics: page "todo".)
+The tracker records queued service messages and the ids needed to reconstruct deduplication. A PendingMessageTracker record is followed immediately by its pending SessionMessageHeader records and payloads.
 
 ### 9.3 Why sessions are snapshotted, and what happens on load
 - During a *running* cluster, an Election makes the new leader re-establish client connections (Elections are fast; clients wait; default session timeout 10 s).
@@ -537,7 +560,6 @@ Timers are written so they can be recreated after restart; **timers that expire 
 - Mechanism: after snapshot load + Election, the leader CMA's normal timeout check finds the CLOSING sessions inactive (`timeOfLastActivity` = -1 in snapshot), publishes a **SessionCloseEvent** to the Log for each, then discards the session.
 
 ### 9.4 Not covered
-`PendingServiceMessageTracker` details and `sweepUncommittedEntriesTo()` (L3164) are "todo: write up rough notes" on the source page. Other CM State enum values, the byte layout (SBE) of snapshot records: `(NOT IN SOURCE)`.
 
 ---
 
@@ -546,6 +568,7 @@ Timers are written so they can be recreated after restart; **timers that expire 
 What this is: `ClusteredServiceContainer` configures/creates a `ClusteredServiceAgent` (Agrona Agent, always on its own thread via an `AgentRunner`) which bridges the Log to your `ClusteredService`. Multiple applications => multiple containers, each with own agent/thread, each consuming the same Log possibly at different rates [src: aeron-cluster/clustered-service] [gh: ClusteredServiceContainer] [gh: ClusteredServiceAgent] [gh: ClusteredService].
 
 ### 10.1 Configuration
+
 | Item | Detail |
 |---|---|
 | `ClusteredServiceContainer.Configuration` | static System-property readers + defaults, "550+ lines" (1.47.0 L150) |
@@ -557,6 +580,7 @@ What this is: `ClusteredServiceContainer` configures/creates a `ClusteredService
 Call once per application with a distinct Context. Constructor concludes Context, passes it to ClusteredServiceAgent constructor, **always creates an AgentRunner** (unlike ConsensusModule, which may use an AgentInvoker). `launch` starts the thread, returns the container. Container later closes the AgentRunner (-> closes agent) on shutdown.
 
 ### 10.3 `Context.conclude()` (once; L788)
+
 | # | Object | Notes |
 |---|---|---|
 | 1 | `ClusterMarkFile` | create/open; timestamp updated within last **10 s** => already-running agent on this cluster dir => exception |
@@ -634,16 +658,19 @@ Everything except the look-ups works by the CSA sending a message to the CM on t
 ---
 
 ## 12. Clustered Service callbacks (ClusteredService interface) [gh: ClusteredService]
+
 | Callback | When (per pages) |
 |---|---|
 | `void onStart(Cluster cluster, Image snapshotImage)` (L49) | once at CSA start; `snapshotImage` is null if no snapshot, else positioned after the agent's own state so the app loads its state |
 | `void onSessionOpen(ClientSession session, long timestamp)` (L57) | after SessionOpenEvent read from Log, after CSA registered the session |
 | `void onSessionClose(ClientSession session, long timestamp, CloseReason closeReason)` | SessionCloseEvent read from Log; session already removed from `sessions` and Egress closed |
 | `void onSessionMessage(ClientSession session, long timestamp, DirectBuffer buffer, int offset, int length, Header header)` (L78) | SessionMessageHeader read from Log (<= commit-pos) |
-| `onTimerEvent` | TimerEvent read from Log (BoundedLogAdapter lists TimerEvent; the callback signature is `(NOT IN SOURCE)`; OUTSIDE-SOURCE general knowledge: `onTimerEvent(long correlationId, long timestamp)`) |
+| `void onTimerEvent(long correlationId, long timestamp)` | A TimerEvent is read from the committed log. |
 | `void onTakeSnapshot(ExclusivePublication snapshotPublication)` (L104) | CSA writes its own state first, then calls this for app state; triggered by ClusterActionRequest (snapshot) from the Log, followed by CSA sending a ServiceAck |
-| `doBackgroundWork()` (L159) | last step of every CSA duty cycle |
-| role change / terminate callbacks | `(NOT IN SOURCE)`: pages mention only that `ServiceTerminationPosition` stops the ClusteredService at a Log position and `NewLeadershipTermEvent` is a Log message the BoundedLogAdapter handles; no callback names are given. Role can be queried via the Cluster interface |
+| `int doBackgroundWork(long nowNs)` | End of the service duty cycle. Return the number of work items. |
+| `void onRoleChange(Cluster.Role newRole)` | Agent switches role, for example on joining or closing the live log. |
+| `void onTerminate(Cluster cluster)` | Agent reaches its termination point or closes an active service. |
+| `void onNewLeadershipTermEvent(...)` | Default callback for a committed term entry (leadershipTermId, logPosition, timestamp, termBaseLogPosition, leaderMemberId, logSessionId, timeUnit, appVersion). |
 
 ### 12.1 BoundedLogAdapter [gh: BoundedLogAdapter]
 Polls the Log Subscription (live Log Publication on leader or replay from a Log Recording during an Election - the service neither knows nor cares; the CM sets it up via JoinLog). The poll is bounded by the commit-pos counter value so uncommitted entries are never processed. Only unpacks fields and calls the matching CSA method; the CSA calls the matching ClusteredService method and may do more (e.g. ClusterActionRequest -> snapshot, then ServiceAck).
@@ -652,34 +679,24 @@ Handled: SessionMessageHeader (-> `onSessionMessage()` L460), TimerEvent, Sessio
 ### 12.2 ServiceAdapter [gh: ServiceAdapter]
 Polls the Service Subscription (CM -> CS). Handled: **JoinLog** (-> `onJoinLog()` L428; create Log subscription in an Election), **ServiceTerminationPosition** (stops the ClusteredService at a given Log position), **RequestServiceAck** (CSA replies with ServiceAck). All handled by the CSA; none reach the ClusteredService.
 
-### 12.3 ServiceAck (what pages say)
+### 12.3 ServiceAck
 - Sent CS -> CM on the ConsensusModule stream; handled by CMA via ConsensusModuleAdapter (also polled several times during an Election to wait for it).
 - Used at startup: CS acks the logPosition from RecoveryState (snapshot position or 0) after loading; CMA waits for it after loading its own snapshot.
 - Sent after a ClusterActionRequest (snapshot) is processed.
 - Sent in reply to RequestServiceAck.
-- Wire fields: `(NOT IN SOURCE on these pages)`; see Messages chapter.
+- Wire template 33 packs logPosition at 0, timestamp at 8, ackId at 16, relevantId at 24 (all i64) and serviceId at 32 (i32). Block length 36. The CM queues acknowledgments per service and waits for all services to reach the expected position and acknowledgment id.
 
 ---
 
 ## 13. Clustered Service duty cycle
 
-`ClusteredServiceAgent.doWork()` (L226), called repeatedly by the AgentRunner after start [src: aeron-cluster/clustered-service/duty-cycle]:
-1. Update the CS `DutyCycleStallTracker` (counters **Cluster container max cycle time**, **Cluster container work cycle time exceeded count**).
-2. "Slow tick work" every **1 ms**.
-3. If the Aeron Client Conductor is driven by an AgentInvoker, invoke it.
-4. Check "various termination conditions" (not enumerated).
-5. If a **1 s** deadline since last update passed, update the clustered-service mark file.
-6. Poll the **ServiceAdapter** (L237) - process Service messages from the CM.
-7. If the BoundedLogAdapter is connected (has an Image log buffer), poll the Log up to commit-pos (L242), passing messages to the ClusteredService.
-8. Call `doBackgroundWork()` on the ClusteredService.
+[official: ClusteredServiceAgent.java:226–260 and checkForClockTick @1.47.0]
 
-Diagram:
-```
-doWork -> stallTracker -> slowTick(1ms) -> [conductor invoker] -> termination checks -> markfile(1s)
-       -> serviceAdapter.poll -> [boundedLogAdapter.poll(<= commit-pos)] -> clusteredService.doBackgroundWork()
-```
-
----
+1. Update the duty-cycle stall tracker.
+2. On a 1 ms clock tick, invoke the Aeron client conductor when configured in invoker mode, check for a closed commit counter and update the mark file when its 1 s deadline elapses.
+3. Also on the tick, poll ServiceAdapter, attempt to join any pending active log, check termination position and respond to a pending request for ServiceAck when its position is reached.
+4. Each duty cycle with an active log, poll BoundedLogAdapter through the commit-position counter. A poll with no work closes the image if the adapter is done.
+5. Call `service.doBackgroundWork(nowNs)` and include its result in the work count.
 
 ## 14. Clustered Service state and snapshots
 
@@ -687,7 +704,7 @@ What this is: the CSA writes via `ServiceSnapshotTaker` and reads via `ServiceSn
 
 ```
 ClusteredServiceSnapshot {
-    SnapshotMarker (START)
+    SnapshotMarker (BEGIN)
     ClientSession            // one for each client session
     SnapshotMarker (END)     // same content as the start marker
     ClusteredService         // application state
@@ -698,6 +715,7 @@ Note the order differs from the CM snapshot: for the CS the END marker comes **b
 **SnapshotMarker** (see section 9.2): `typeId` 2 for ClusteredService; `appVersion` is set on the **ClusteredServiceContainer** (Context, L1041 linked), default 0.0.1.
 
 **ClientSession record**
+
 | field | type | meaning |
 |---|---|---|
 | clusterSessionId | long | session id |
@@ -720,13 +738,36 @@ service-N recording: START(2) | ClientSession* | END(2) | app state
 
 ---
 
+### 14.1 Snapshot record layouts
+
+[official: aeron-cluster-codecs.xml @1.47.0] Offsets are relative to the body following the 8-byte SBE header. Variable fields follow the acting fixed block.
+
+| Id | Template | Fixed bytes | Fixed fields at body-relative offsets | Groups and data in wire order |
+|---|---|---:|---|---|
+| 100 | `SnapshotMarker` | 40 | `0:typeId` int64, `8:logPosition` int64, `16:leadershipTermId` int64, `24:index` int32, `28:mark` SnapshotMark, `32:timeUnit` ClusterTimeUnit (v4+) optional, `36:appVersion` version_t (v4+) optional | — |
+| 102 | `ClientSession` | 12 | `0:clusterSessionId` int64, `8:responseStreamId` int32 | `responseChannel` ASCII; `encodedPrincipal` bytes |
+| 103 | `ClusterSession` | 40 | `0:clusterSessionId` int64, `8:correlationId` int64, `16:openedLogPosition` int64, `24:timeOfLastActivity` time_t, `32:closeReason` CloseReason, `36:responseStreamId` int32 | `responseChannel` ASCII |
+| 104 | `Timer` | 16 | `0:correlationId` int64, `8:deadline` time_t | — |
+| 105 | `ConsensusModule` | 28 | `0:nextSessionId` int64, `8:nextServiceSessionId` int64 (v3+) optional, `16:logServiceSessionId` int64 (v3+) optional, `24:pendingMessageCapacity` capacity_t (v3+) optional | — |
+| 107 | `PendingMessageTracker` | 24 | `0:nextServiceSessionId` int64, `8:logServiceSessionId` int64, `16:pendingMessageCapacity` capacity_t optional, `20:serviceId` int32 | — |
+
 ## 15. Cluster time and timers
 - The **leader CM's clock is official**: each Log message from Ingress gets `timestamp` = leader's cluster clock at append; replay uses the same timestamp, so services process each message at deterministic time [src: consensus-module/message-handling].
 - Time unit: `ClusterTimeUnit` MILLIS / MICROS / NANOS (recorded in SnapshotMarker.timeUnit); session timeout default constant is in nanoseconds (`SESSION_TIMEOUT_DEFAULT_NS`).
-- Timer lifecycle: service schedules a timer (method name `(NOT IN SOURCE)`) -> ScheduleTimer msg -> CM `onScheduleTimer()` adds to `TimerService` -> leader consensusWork checks expired timers each cycle and appends **TimerEvent** to the Log -> every service gets it via BoundedLogAdapter -> `onTimerEvent`. CancelTimer removes. Timers are in the CM snapshot (correlationId, deadline); timers expired during downtime fire on next start.
+- Timer lifecycle: service schedules a timer via `Cluster.scheduleTimer(long correlationId, long deadline)` -> ScheduleTimer msg -> CM `onScheduleTimer()` adds to `TimerService` -> leader consensusWork checks expired timers each cycle and appends **TimerEvent** to the Log -> every service gets it via BoundedLogAdapter -> `onTimerEvent`. CancelTimer removes. Timers are in the CM snapshot (correlationId, deadline); timers expired during downtime fire on next start.
 - Followers do not fire timers themselves; they only receive TimerEvents from the Log.
 
 ---
+
+### 15.1 Cluster clock and timer implementation
+
+`Cluster.scheduleTimer(correlationId, deadline)` supplies deadlines in cluster time units. The default cluster clock is MillisecondClusterClock. The built-in WheelTimerService uses an 8 ms default tick and 128 slots with this clock. PriorityHeapTimerService is an alternative. CM advances timers on the leader and writes expirations to the replicated log. [official: ConsensusModule.java Configuration, WheelTimerService.java, PriorityHeapTimerService.java and ConsensusModuleAgent.java @1.47.0]
+
+### 15.2 Termination and acknowledgments
+
+[official: ConsensusModuleAgent.java onServiceAck, checkClusterControlToggle and terminateOnServiceAck; ClusteredServiceAgent.java @1.47.0]
+
+SHUTDOWN writes a SNAPSHOT action, then coordinates termination at the designated log position. ABORT initiates termination without taking a snapshot. The service receives ServiceTerminationPosition, processes through the requested position when available, invokes `onTerminate` and attempts the final acknowledgment. Service acknowledgments are correlated by service id, monotonically increasing ack id and log position. In SNAPSHOT state the relevant id carries the service’s recording id. The CM requires a valid recording id for every service before completing the snapshot.
 
 ## 16. Startup ordering across CM and services (cross-component)
 ```
@@ -759,24 +800,24 @@ Base `https://github.com/aeron-io/aeron/blob/<ref>/aeron-cluster/src/main/java/i
 
 1. **What happens if I start a second Consensus Module (or service) on the same cluster directory?** `Context.conclude()` opens the ClusterMarkFile; if its timestamp was updated within the last 10 s, it assumes an agent is running and throws, aborting creation. Same rule for the Clustered Service.
 2. **How often is the mark file updated?** Once per second by the running agent (CM slow-tick work; CSA duty cycle 1 s deadline). Staleness threshold is 10 s.
-3. **What's the CM slow-tick period vs the service's?** CM `slowTickWork()` every 10 ms; ClusteredServiceAgent slow tick every 1 ms.
+3. **What is the CM slow-tick period versus the service’s?** The CM uses a 10 ms idle interval and becomes eligible again on the next cycle after productive work. The service tick checks elapsed time on a 1 ms cadence.
 4. **Default client session timeout and its property?** 10 s; `aeron.cluster.session.timeout`; constant `SESSION_TIMEOUT_DEFAULT_NS` (ConsensusModule.java L672). Any Ingress SessionMessageHeader or SessionKeepAlive resets `timeOfLastActivityNs`.
 5. **Which timeout triggers an Election on the leader and on a follower?** Both use `aeron.cluster.leader.heartbeat.timeout` (10 s): the leader starts an Election "inactive follower quorum" if a quorum hasn't sent AppendPosition within 10 s; follower/candidate starts one "leader heartbeat timeout" after 10 s without a leader message.
 6. **How often are CommitPosition / AppendPosition messages sent?** On change, or after 200 ms without one (leader sends CommitPosition; follower sends AppendPosition).
 7. **What role does a CM start in?** FOLLOWER (set in the ConsensusModuleAgent constructor).
 8. **Does the Clustered Service run on the CM's thread?** No. CSA always has an AgentRunner thread. The CM may use an AgentInvoker; its Aeron client conductor is in invoker mode (no extra thread); the CS Aeron client conductor runs on its own AgentRunner by default.
-9. **Why does a follower's service lag the CM?** Follower CM polls the Log up to notifiedCommitPosition, then sets the commit-pos counter; the service polls only up to commit-pos, so it runs "after the Consensus Module".
+9. **Why does the service lag the follower CM?** The follower CM reads through the minimum of leader-notified commit and local Archive append positions, publishes the position reached, and the service reads only up to that counter.
 10. **How does the service avoid processing uncommitted entries?** BoundedLogAdapter is bounded by the commit-pos counter set by the CM.
 11. **Can the service tell replay from live?** No - no marker; JoinLog subscription may be live or replay.
 12. **Where does the cluster timestamp in onSessionMessage come from?** The leader's cluster clock at the time `onIngressMessage()` appended it to the Log; the client's Ingress timestamp is ignored.
-13. **What messages does a follower process on Ingress?** Only SessionConnectRequest (creating a redirect: ClusterSession in `redirectUserSessions`, REDIRECT SessionEvent when Egress connects, then Egress closed). Everything else is ignored.
+13. **What does a follower process on ingress?** It redirects session-connect requests and can forward ChallengeResponse to the leader over the consensus stream. The leader only hands a response to the authenticator for a matching pending session in CHALLENGED.
 14. **Why don't followers assign clusterSessionId?** To avoid conflicting with ids assigned by the leader; they keep the session only long enough to redirect.
-15. **What makes the leader reject a connect request?** Incompatible client version, or already at the maximum number of ClusterSessions -> error message, `rejectedUserSessions`, ERROR SessionEvent.
+15. **What makes the leader reject a connect request?** A mismatched client major version or a full pending-plus-open session count yields ERROR. A failed authentication yields AUTHENTICATION_REJECTED.
 16. **What are SessionEvent codes?** OK, CLOSED, ERROR, REDIRECT.
 17. **List ClusterSession states.** INIT, CONNECTING, CONNECTED, CHALLENGED, AUTHENTICATED, REJECTED, OPEN, CLOSING, INVALID, CLOSED.
 18. **List ClusterSession ActionTypes and which are in `sessions`?** CLIENT, BACKUP, HEARTBEAT, STANDBY_SNAPSHOT; only CLIENT sessions are in the main `sessions` list.
 19. **Which Authenticator methods get a SessionProxy?** `onConnectedSession` and `onChallengedSession` only. `onConnectRequest` and `onChallengeResponse` do not, so decisions from `onChallengeResponse` must be stored and applied at the next `onChallengedSession`.
-20. **How do I time out a challenge?** In `onChallengedSession()` (called every 10 ms slow tick while CHALLENGED), call `sessionProxy.reject()` when your deadline passes.
+20. **How do I time out a challenge?** In `onChallengedSession()` (called on slow ticks while CHALLENGED), call `sessionProxy.reject()` when your deadline passes.
 21. **What does DefaultAuthenticator do?** Nothing; marks the session AUTHENTICATED at `onConnectedSession`.
 22. **Which messages does the CM send on Egress?** SessionEvent, NewLeaderEvent, Challenge, AdminResponse, BackupResponse. The service sends only SessionMessageHeader-wrapped app messages.
 23. **What happens to Egress offers on followers?** `ClientSession.offer/tryClaim` return `MOCKED_OFFER`, treated as success; nothing is sent.
@@ -793,8 +834,8 @@ Base `https://github.com/aeron-io/aeron/blob/<ref>/aeron-cluster/src/main/java/i
 34. **Why a PendingServiceMessageTracker?** A service-offered message could be appended, then a snapshot taken before it is Committed -> it would be lost; the tracker holds it until Committed and is saved in the CM snapshot.
 35. **How does the CM detect a stalled duty cycle?** DutyCycleStallTracker updates "Cluster max cycle time" and "Cluster work cycle time exceeded count"; service equivalents are "Cluster container max cycle time" and "Cluster container work cycle time exceeded count". SnapshotDurationTracker flags slow snapshots.
 36. **What does the leader do in consensusWork each cycle?** Expire timers into TimerEvents, poll pending service messages, poll Ingress, then AppendPosition -> quorum -> CommitPosition (if changed or 200 ms) -> sweep uncommitted entries.
-37. **What can ClusterTool toggle?** The Cluster control toggle counter (leader checks in slow tick): SUSPEND, RESUME, SNAPSHOT. A separate Node control toggle (any node) is used only for standby snapshot replication (Premium).
-38. **Do ConsensusAdapter messages include dynamic join?** In schema but ignored: SnapshotRecordingQuery, AddPassiveMember, ClusterMembersChange, SnapshotRecordings, JoinCluster (dynamic join removed in 1.41.0).
+37. **What can ClusterTool toggle?** It can request suspend, resume, snapshot, shutdown or abort. The cluster-wide toggle is distinct from NodeControl actions such as standby snapshot replication.
+38. **Does 1.47.0 support dynamic join?** Cluster membership uses configured members. The schema retains legacy message definitions.
 39. **Does the service connect to the Archive permanently?** No - only to take/load snapshots; the CM stays connected.
 40. **What does JoinLog do?** Sent by the CM in an Election via the Service stream; CSA creates the Log Subscription; also tells whether it is leader.
 41. **Is `ServiceTerminationPosition` visible to my app?** No; handled by the CSA, stops the ClusteredService at the specified Log position.
@@ -804,22 +845,23 @@ Base `https://github.com/aeron-io/aeron/blob/<ref>/aeron-cluster/src/main/java/i
 45. **How big are the Configuration/Context classes?** CM: 1000+ and 3000+ lines; CS: 550+ and 1500+ lines.
 
 ## Quick reference
+
 | Item | Value |
 |---|---|
-| CM slow tick | 10 ms |
+| CM slow tick | 10 ms idle cadence; eligible again on the next cycle after productive work |
 | CS slow tick | 1 ms |
 | Mark file update / staleness | 1 s / 10 s |
 | Session timeout | 10 s (`aeron.cluster.session.timeout`, `SESSION_TIMEOUT_DEFAULT_NS`) |
 | Leader heartbeat timeout | 10 s (`aeron.cluster.leader.heartbeat.timeout`) |
 | Commit/AppendPosition resend | on change or 200 ms |
-| Initial role | FOLLOWER; after onStart state `ConsensusModule.State.ACTIVE` |
+| CM role and state | FOLLOWER initially. State codes INIT 0, ACTIVE 1, SUSPENDED 2, SNAPSHOT 3, QUITTING 4, TERMINATING 5, CLOSED 6. |
 | ClusterSession.State | INIT, CONNECTING, CONNECTED, CHALLENGED, AUTHENTICATED, REJECTED, OPEN, CLOSING, INVALID, CLOSED |
 | ClusterSession.Action | CLIENT, BACKUP, HEARTBEAT, STANDBY_SNAPSHOT |
-| SessionEvent codes | OK, CLOSED, ERROR, REDIRECT |
+| SessionEvent codes | OK 0, ERROR 1, REDIRECT 2, AUTHENTICATION_REJECTED 3, CLOSED 4 |
 | CloseReason | CLIENT_ACTION, SERVICE_ACTION, TIMEOUT (NULL_VAL when open) |
 | SnapshotMarker | typeId(long: 1 CM,2 CS), logPosition(long), leadershipTermId(long), index(int,0), mark(BEGIN/SECTION/END), timeUnit(MILLIS/MICROS/NANOS), appVersion(int, 0.0.1) |
-| CM snapshot | START, ConsensusModule, ClusterSession*, Timer*, PendingMessageTracker*, END |
-| CS snapshot | START, ClientSession*, END, app state |
+| CM snapshot | BEGIN, ConsensusModule, OPEN/CLOSING ClusterSession records, Timer records, each PendingMessageTracker and its raw pending messages, END, optional extension data |
+| Service snapshot | BEGIN, ClientSession records, END, then application data |
 | ClientSession snapshot | clusterSessionId long, responseStreamId int, responseChannel String, encodedPrincipal byte[] |
 | CM mark/other files | cluster-mark.dat, node-state.dat, recording.log |
 | CS mark file | `cluster-mark-` ... `service-0.dat` |
@@ -829,3 +871,5 @@ Base `https://github.com/aeron-io/aeron/blob/<ref>/aeron-cluster/src/main/java/i
 | CS->CM msgs | SessionMessageHeader, ScheduleTimer, CancelTimer, ServiceAck, CloseSession |
 | Log msgs seen by CS | SessionMessageHeader, TimerEvent, SessionOpenEvent, SessionCloseEvent, ClusterActionRequest, NewLeadershipTermEvent |
 | Followers' offer | `ClientSession.MOCKED_OFFER` |
+| Follower commit | Poll through min(leader-notified commit, local append/recording stop). Publish the actual adapter position to gate services. |
+| Leader commit | Minimum of quorum position and local recorded append position. Notify on progress or at the heartbeat interval. |

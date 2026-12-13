@@ -1,5 +1,7 @@
 # Chapter 5 - Aeron Cluster: Client, Files on Disk, Counters, Tools
 
+This chapter uses the Java Cluster client and tools in Aeron **1.47.0** as its baseline. Tagged source references identify implementation or schema evidence. Later behavior and worked examples carry their own labels.
+
 Sources: theaeronfiles.com pages `aeron-cluster/client`, `cluster-files`, `counters`, `tools`, `tools/cluster-backup`, `tools/cluster-tool`. Cluster content is based on **Aeron 1.47.0**. Convention: `[src: page]` traces to the page; `(DERIVED)` = computed by me from the source; `(UNVERIFIED)` = inference; `(OUTSIDE-SOURCE: ...)` = general knowledge not on the page. The source pages are thin on byte layouts for the cluster files (mark file, node-state file) and on counter type ids; those gaps are stated explicitly rather than filled in.
 
 GitHub link base for 1.47.0: `https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/...`
@@ -69,12 +71,12 @@ Client App --connect(Context)--> conclude Context --> create Aeron client --> Me
                 |
                 +--> AsyncConnect (polled by connect())
                        CREATE_EGRESS_SUBSCRIPTION
-                       CREATE_INGRESS_PUBLICATIONS  (1 per member if unicast; 1 if multicast)
+                       CREATE_INGRESS_PUBLICATIONS  (one per configured endpoint, or one on ingressChannel)
                        AWAIT_PUBLICATION_CONNECTED
                        SEND_MESSAGE  (SessionConnectRequest | ChallengeResponse)
                        POLL_RESPONSE --Challenge--> SEND_MESSAGE
                                      --SessionEvent OK--> CONCLUDE_CONNECT --> AeronCluster
-                                     --SessionEvent REDIRECT--> (new leader pub) AWAIT_PUBLICATION_CONNECTED
+                                     --SessionEvent REDIRECT--> (reuse/create leader pub) AWAIT_PUBLICATION_CONNECTED
                                      --AUTHENTICATION_REJECTED / ERROR--> throw exception
 ```
 
@@ -84,23 +86,24 @@ Client App --connect(Context)--> conclude Context --> create Aeron client --> Me
 
 | # | State | What happens |
 |---|---|---|
-| 1 | `CREATE_EGRESS_SUBSCRIPTION` | creates the Egress Subscription; once created, wraps it with an `EgressPoller` |
-| 2 | `CREATE_INGRESS_PUBLICATIONS` | creates an Ingress Publication **to each cluster member if unicast**, or **one** Ingress Publication if **multicast**. Default: ExclusivePublications; configurable to ConcurrentPublications (multi-thread use) |
-| 3 | `AWAIT_PUBLICATION_CONNECTED` | unicast: waits for the **first** Ingress Publication to be connected. Multicast: waits for the multicast Publication to be connected. Once connected it **resolves the Egress endpoint** (resolving the actual port if ephemeral) and **prepares the `SessionConnectRequest`**, including credentials from the `CredentialsSupplier` |
-| 4 | `SEND_MESSAGE` | sends the prepared message to the cluster on the Ingress Publication |
-| 5 | `POLL_RESPONSE` | polls the `EgressPoller` for **one** message (see sub-rules below) |
-| 6 | `CONCLUDE_CONNECT` | now connected to the leader's Ingress and the leader has connected back on the client's Egress. Creates the `AeronCluster` containing the Ingress Publication, Egress Subscription, the **`clusterSessionId`** assigned by the leader, `leadershipTermId`, `leaderMemberId`. **Closes any Ingress Publications to followers** and returns the `AeronCluster` |
+| −1 | `CREATE_EGRESS_SUBSCRIPTION` | Creates the egress subscription and wraps it with an EgressPoller. |
+| 0 | `CREATE_INGRESS_PUBLICATIONS` | With an endpoint map, makes one publication per endpoint by substituting the UDP endpoint. Failed members can be skipped if at least one publication succeeds. Without a map, creates one on ingressChannel. Exclusive is the default. |
+| 1 | `AWAIT_PUBLICATION_CONNECTED` | Selects the first connected publication, resolves the egress port if ephemeral, and prepares SessionConnectRequest with the supplied credentials. |
+| 2 | `SEND_MESSAGE` | Offers the prepared SessionConnectRequest or ChallengeResponse. |
+| 3 | `POLL_RESPONSE` | Polls egress for the response that matches the current correlation id. |
+| 4 | `CONCLUDE_CONNECT` | Builds the client around the chosen leader publication, egress subscription and session ids. Closes remaining follower publications. |
+| 5 | `DONE` | Terminal. The client has been returned. |
 
 `POLL_RESPONSE` rules:
 
 | Message received | Action |
 |---|---|
-| `Challenge` | prepares a `ChallengeResponse`, taking the response data from the `CredentialsSupplier`; **moves back to `SEND_MESSAGE`** |
+| `Challenge` | For the matching correlation id, copies the cluster session id, calls CredentialsSupplier.onChallenge, assigns a fresh correlation id, and returns to SEND_MESSAGE with template 8 (ChallengeResponse). |
 | `SessionEvent` with EventCode `OK` | move to `CONCLUDE_CONNECT` |
 | `SessionEvent` with EventCode `AUTHENTICATION_REJECTED` or `ERROR` | **throws an exception** |
-| `SessionEvent` with EventCode `REDIRECT` | reads `leaderMemberId` and **updates all the Ingress endpoints from the message**; then **disconnects any Ingress Publications**, **creates an Ingress Publication to the leader**, and moves back to `AWAIT_PUBLICATION_CONNECTED` |
+| SessionEvent REDIRECT | Parses the updated endpoint map, keeps any publication already registered for the announced leader and closes the others. Creates a leader publication if required, then resumes AWAIT_PUBLICATION_CONNECTED. |
 
-EventCodes named on this page: `OK`, `AUTHENTICATION_REJECTED`, `ERROR`, `REDIRECT`.
+Wire EventCodes are OK 0, ERROR 1, REDIRECT 2, AUTHENTICATION_REJECTED 3 and CLOSED 4. The connect loop does not act on CLOSED. ERROR throws ClusterException; AUTHENTICATION_REJECTED throws AuthenticationException. The overall connect deadline defaults to 5 s (`aeron.cluster.message.timeout`), while the server session inactivity timeout defaults to 10 s (`aeron.cluster.session.timeout`). [official: AeronCluster.java:1834–1863,2075–2147,2204–2309; ConsensusModule.java:666–672; cluster codecs XML @1.47.0]
 
 ### 1.6 Authentication (client side)
 
@@ -116,7 +119,7 @@ Two levels:
 | Item | Detail |
 |---|---|
 | Egress Subscription | created **first**, by the client (CREATE_EGRESS_SUBSCRIPTION), on the client's egress channel (`aeron:udp?endpoint=<client host>:<port or 0>`) |
-| Ingress Publication(s) | one per member (unicast, default ExclusivePublication) or one multicast; target = member **Ingress** endpoint from `ingressEndpoints` `0=host:port,...` |
+| Ingress publication(s) | One publication per configured UDP endpoint, or one on ingressChannel when no endpoint map is set. Exclusive by default. |
 | Connect message | `SessionConnectRequest` (includes the client's egress channel + credentials) |
 | Result of connect | `clusterSessionId`, `leadershipTermId`, `leaderMemberId` |
 | Steady state | exactly one Ingress Publication (to the leader) + the Egress Subscription |
@@ -124,6 +127,21 @@ Two levels:
 | Lost connection | client does **not** reconnect itself |
 
 ---
+
+### 1.8 Client defaults
+
+[official: AeronCluster.Configuration @1.47.0]
+
+| prop | default |
+|---|---|
+| aeron.cluster.message.timeout | 5 s (connect deadline and message timeout) |
+| aeron.cluster.ingress.endpoints | null |
+| aeron.cluster.ingress.channel | null |
+| aeron.cluster.ingress.stream.id | 101 |
+| aeron.cluster.egress.channel | null |
+| aeron.cluster.egress.stream.id | 102 |
+
+The client header protocol version is 0.3.0. `sendKeepAlive()` offers the leadership term and cluster session ids. Poll egress for `NewLeaderEvent` to refresh the leader publication and term.
 
 ## 2. Files on Disk (Cluster Files)
 
@@ -167,9 +185,35 @@ Location is set by the **`clusterDir`** configuration on the **ConsensusModule C
 
 1. `cluster-mark.dat` - mark file; stops a second instance of the Consensus Module starting in the same `clusterDir`; stores metadata about the cluster and a distinct error log.
 2. `recording.log` - the cluster's index into the Recordings it created in the Archive.
-3. `node-state.dat` - node-specific data that can't live in a snapshot (identical across all nodes).
+3. `node-state.dat` - node-specific election state kept independently of the shared snapshot contents.
 
 #### 2.4.1 `cluster-mark.dat`
+
+**Mark file bytes** [official: ClusterMarkFile.java, RecordingLog.java, NodeStateFile.java and their schemas @1.47.0].
+
+- Constants: HEADER_LENGTH = 8*1024 (8192); ERROR_BUFFER_MIN_LENGTH = 1 MiB; file length = 8192 + errorBufferLength; FILENAME `cluster-mark.dat`; service files `cluster-mark-service-<serviceId>.dat`; link files `.lnk` (`cluster-mark.lnk`, `cluster-mark-service-<id>.lnk`) used with `aeron.cluster.mark.file.dir`; MAJOR.MINOR.PATCH = 0.3.0 (SEMANTIC_VERSION, written as ready signal; -1 = failed start). CM error buffer prop `aeron.cluster.error.buffer.length` default 1 MiB; service `aeron.cluster.service.error.buffer.length` default 1 MiB. Dir default `aeron.cluster.dir` = "aeron-cluster".
+- Layout: bytes 0..7 SBE message header (blockLength u16, templateId u16=200, schemaId u16=110, version u16), little endian. Body (blockLength 128; offsets absolute = 8 + field offset, DERIVED from consecutive SBE packing):
+
+| abs off | field | type |
+|---|---|---|
+| 8 | version (ready signal, semantic version int; written last by signalReady) | int32 |
+| 12 | componentType: UNKNOWN 0, CONSENSUS_MODULE 1, CONTAINER 2, BACKUP 3, STANDBY 4 (since v1) | int32 |
+| 16 | activityTimestamp (ms epoch, ordered-updated heartbeat) | int64 |
+| 24 | startTimestamp | int64 |
+| 32 | pid | int64 |
+| 40 | candidateTermId (volatile) | int64 |
+| 48 | archiveStreamId | int32 |
+| 52 | serviceStreamId | int32 |
+| 56 | consensusModuleStreamId | int32 |
+| 60 | ingressStreamId | int32 |
+| 64 | memberId | int32 |
+| 68 | serviceId | int32 |
+| 72 | headerLength | int32 (=8192) |
+| 76 | errorBufferLength | int32 |
+| 80 | clusterId | int32 |
+| 136 | var data (each = uint32 length + ASCII): aeronDirectory, controlChannel, ingressChannel, serviceName, authenticator, servicesClusterDir (since v1) | |
+  Error log (DistinctErrorLog) starts at offset headerLength (8192), length errorBufferLength. Schema id 110, version 2, semanticVersion 5.4. Files written by older code (no SBE header) detected by checking both template id 200 and schema id 110 -> headerOffset 0.
+- ClusterTool reads memberId, serviceStreamId, consensusModuleStreamId, aeronDirectory, controlChannel (ClusterMarkFile.loadControlProperties).
 
 A mark file for the Consensus Module with **two sections**:
 
@@ -180,9 +224,23 @@ A mark file for the Consensus Module with **two sections**:
 
 Usage: used the same way as the Archive's mark file - to **stop a second instance of Aeron Cluster starting with the same cluster directory**. **Multiple cluster instances can run on one machine by using different cluster directories.**
 
-Layout gap: the source page does **not** list the MarkFileHeader field offsets/sizes; they live in `aeron-cluster-mark-codecs.xml` (SBE schema). (OUTSIDE-SOURCE: the header also carries version and activity timestamp fields, ctrl/service stream ids, and header length; not verified here.) What the source confirms is the set of values listed above; the header-length/error-log split offsets are not given.
-
 #### 2.4.2 `recording.log`
+
+**RecordingLog bytes** [official: ClusterMarkFile.java, RecordingLog.java, NodeStateFile.java and their schemas @1.47.0].
+
+Little-endian, entries appended, each 64-byte aligned (RECORD_ALIGNMENT=64), MAX_ENTRY_LENGTH 4096:
+
+| off | size | field |
+|---|---|---|
+| 0 | 8 | recordingId |
+| 8 | 8 | leadershipTermId |
+| 16 | 8 | termBaseLogPosition |
+| 24 | 8 | logPosition (NULL_POSITION -1 until committed) |
+| 32 | 8 | timestamp (cluster clock time unit, not necessarily ms) |
+| 40 | 4 | serviceId (-1 = CM / term; ConsensusModule.Configuration.SERVICE_ID) |
+| 44 | 4 | entryType; bit 31 (ENTRY_TYPE_INVALID_FLAG = 1<<31) = invalid; whole value -1 = removed entry |
+| 48 | 4+n | archiveEndpoint (int length + ASCII), ONLY for STANDBY_SNAPSHOT |
+Types: TERM 0, SNAPSHOT 1, STANDBY_SNAPSHOT 2. Entry length = 64 for TERM/SNAPSHOT; align(48+4+len, 64) for standby. Max endpoint len = 4096-48-4.
 
 The Consensus Module stores the Log and any snapshots as Recordings in the Archive. The Archive has a catalog of Recordings but **doesn't know what's in each of them** - that is what `recording.log` is for. The CM uses it to:
 
@@ -199,9 +257,9 @@ Entry fields (as printed by `ClusterTool recording-log`):
 | `leadershipTermId` | the leadership term; for a SNAPSHOT row it is the term in which the snapshot was taken |
 | `termBaseLogPosition` | start position of the leadership term in the Log |
 | `logPosition` | end position of the term (or the position the snapshot was taken at). **Left unset (-1 in the example) while the leadership term is active.** When the next term starts, the previous term's logPosition is filled in |
-| `timestamp` | epoch millis (e.g. 1745823206184) |
+| `timestamp` | Cluster-clock time (milliseconds with the default clock). |
 | `serviceId` | **`-1` = null value** (Consensus Module snapshot, or a TERM entry that is not service-specific); `0`, `1`, ... = Clustered Service id |
-| `type` | `TERM` or `SNAPSHOT` (the snapshots page also mentions a standby-snapshot entry type in Premium; see 6.4) |
+| `type` | TERM 0, SNAPSHOT 1, STANDBY_SNAPSHOT 2. |
 | `isValid` | boolean |
 | `entryIndex` | index of the entry in the file |
 
@@ -235,11 +293,21 @@ Row-by-row [src: aeron-cluster/cluster-files]:
 
 Note (DERIVED): the first TERM entry ends at 1504 whereas the snapshot was at 1408 - a snapshot position can be before the end of the term in which it was taken; the snapshot's `termBaseLogPosition` is the term's base (0), not its own position.
 
-Ordering pattern (DERIVED): for each snapshot the Clustered Service(s) entry is written before the CM (serviceId -1) entry (service rows 1/4, CM rows 2/5).
+In the normal snapshot write path, the agent appends service entries in descending service-id order and appends the CM entry (service id −1) last. [official: ConsensusModuleAgent.java:3342–3355 @1.47.0]
 
 #### 2.4.3 `node-state.dat`
 
-Quoting the NodeStateFile javadoc (https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/NodeStateFile.java): *"An extensible list of information relating to a specific cluster node. Used to track persistent state that is node specific and shouldn't be present in the snapshot, e.g. candidateTermId."* The javadoc also describes the file contents and high-level structure. The stored fields are defined in `aeron-cluster-node-state-codecs.xml` (https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/resources/cluster/aeron-cluster-node-state-codecs.xml). Reason it exists: such data can't be in a snapshot because snapshots are identical across all nodes. [src: aeron-cluster/cluster-files] The page gives no byte layout. (The `candidateTermId` is the Raft "votedFor/current term" style persistent election state, UNVERIFIED mapping.)
+**Node state bytes** [official: ClusterMarkFile.java, RecordingLog.java, NodeStateFile.java and their schemas @1.47.0].
+
+- File name `node-state.dat`, created 1 MiB (1<<20) mapped. Everything 8-byte aligned.
+- Offset 0: NodeStateHeader (block 8): version int32 (= ClusterMarkFile.SEMANTIC_VERSION), padding int32. NO leading SBE message header for the file header.
+- Then entries each with a 16-byte message header (blockLength u16, templateId u16, schemaId u16, version u16, frameLength int32, padding int32) then body; next entry at align(frameLength, 8).
+- Entry 1 @8: CandidateTerm template 301: candidateTermId int64 @24 (volatile, 8-aligned), timestamp int64 @32, logPosition int64 @40; frameLength=16+24=40. Initial values all -1 (NULL_VALUE).
+- Footer @48: nodeStateFooter template 304 (header only, frameLength 16).
+- Schema also defines ClusterMembers template 303 (leadershipTermId int64, memberId int32, highMemberId int32, var ASCII clusterMembers) but NodeStateFile at 1.47.0 and master does not write it.
+- Update: updateCandidateTermId writes logPosition, timestamp, then candidateTermId volatile; proposeMaxCandidateTermId only raises. Sync (`force()`) when fileSyncLevel > 0.
+
+NodeStateFile holds local persistent election state. Its candidateTermId is the maximum candidate term the member has recorded, used to reject stale ballots. [official: NodeStateFile.java; Election.java:332–365 @1.47.0]
 
 ### 2.5 Clustered Service directory
 
@@ -251,11 +319,52 @@ Location set by the **`clusterDir`** configuration on the **ClusteredServiceCont
 
 ## 3. Counters
 
+### Stable type ids and enum values
+
+[official: AeronCounters.java; ClusterCounters.java; ClusterControl.java; ConsensusModule.java; Cluster.java; ElectionState.java @1.47.0]
+
+Counter key = int32 clusterId (container counters: clusterId int32 + serviceId int32). Label = `<name> - clusterId=<n>` (+ ` serviceId=<n>`), versioned ones (errors counters) append ` version=x commit=y`.
+
+| type id | constant | label (base name) |
+|---|---|---|
+| 200 | CLUSTER_CONSENSUS_MODULE_STATE | Consensus Module state |
+| 201 | CLUSTER_NODE_ROLE | Cluster node role |
+| 202 | CLUSTER_CONTROL_TOGGLE | Cluster control toggle |
+| 203 | CLUSTER_COMMIT_POSITION | Cluster commit-pos: (colon is real, in source) |
+| 204 | CLUSTER_RECOVERY_STATE | Cluster recovery: leadershipTermId=... (RecoveryState.NAME) |
+| 205 | CLUSTER_SNAPSHOT_COUNTER | Cluster snapshot count |
+| 207 | CLUSTER_ELECTION_STATE | Cluster election state |
+| 208 | CLUSTER_BACKUP_STATE | ClusterBackup State |
+| 209 | CLUSTER_BACKUP_LIVE_LOG_POSITION | ClusterBackup live log position |
+| 210 | CLUSTER_BACKUP_QUERY_DEADLINE | ClusterBackup next query deadline in ms |
+| 211 | CLUSTER_BACKUP_ERROR_COUNT | ClusterBackup errors |
+| 212 | CLUSTER_CONSENSUS_MODULE_ERROR_COUNT | Cluster Errors |
+| 213 | CLUSTER_CLIENT_TIMEOUT_COUNT | Cluster timed out client count |
+| 214 | CLUSTER_INVALID_REQUEST_COUNT | Cluster invalid request count |
+| 215 | CLUSTER_CLUSTERED_SERVICE_ERROR_COUNT | Cluster Container Errors (key clusterId+serviceId) |
+| 216 | CLUSTER_MAX_CYCLE_TIME | Cluster max cycle time in ns |
+| 217 | CLUSTER_CYCLE_TIME_THRESHOLD_EXCEEDED | Cluster work cycle time exceeded count: threshold=...ns |
+| 218 | CLUSTER_CLUSTERED_SERVICE_MAX_CYCLE_TIME | Cluster container max cycle time in ns |
+| 219 | CLUSTER_CLUSTERED_SERVICE_CYCLE_TIME_THRESHOLD_EXCEEDED | Cluster container work cycle time exceeded count |
+| 220-223, 227, 228, 231 | CLUSTER_STANDBY_{STATE, ERROR_COUNT, HEARTBEAT_RESPONSE_COUNT, CONTROL_TOGGLE, MAX_CYCLE_TIME, CYCLE_TIME_THRESHOLD_EXCEEDED, SOURCE_MEMBER_ID} | standby (Cluster Standby) counters |
+| 224-226, 229, 230 | TRANSITION_MODULE_{STATE, CONTROL_TOGGLE, ERROR_COUNT, MAX_CYCLE_TIME, CYCLE_TIME_THRESHOLD_EXCEEDED} | transition module |
+| 232 | CLUSTER_STANDBY_SNAPSHOT_COUNTER | Cluster standby snapshots received |
+| 233 | NODE_CONTROL_TOGGLE | Node control toggle |
+| 234 | CLUSTER_TOTAL_MAX_SNAPSHOT_DURATION | Total max snapshot duration in ns |
+| 235 | CLUSTER_TOTAL_SNAPSHOT_DURATION_THRESHOLD_EXCEEDED | Total max snapshot duration exceeded count: threshold=...ns |
+| 236 | CLUSTERED_SERVICE_MAX_SNAPSHOT_DURATION | Clustered service max snapshot duration in ns |
+| 237 | CLUSTERED_SERVICE_SNAPSHOT_DURATION_THRESHOLD_EXCEEDED | Clustered service max snapshot duration exceeded count |
+| 238 | CLUSTER_ELECTION_COUNT | Cluster election count |
+| 239 | CLUSTER_LEADERSHIP_TERM_ID | Cluster leadership term id |
+| 240 | CLUSTER_BACKUP_SNAPSHOT_RETRIEVE_COUNT | (backup) |
+
+The cluster toggle moves from NEUTRAL into an action; SUSPEND can also transition directly to RESUME. Codes are INACTIVE 0, NEUTRAL 1, SUSPEND 2, RESUME 3, SNAPSHOT 4, SHUTDOWN 5, ABORT 6, STANDBY_SNAPSHOT 7. The SBE ClusterAction is SUSPEND 0, RESUME 1, SNAPSHOT 2. The CM state codes are INIT 0, ACTIVE 1, SUSPENDED 2, SNAPSHOT 3, QUITTING 4, TERMINATING 5 and CLOSED 6. Cluster roles are FOLLOWER 0, CANDIDATE 1 and LEADER 2. See chapter 07 for the full election-state table.
+
 **What this is.** Cluster-related Counters live in the Media Driver's `cnc.dat` (together with Transport and Archive counters) and are read by tools such as `AeronStat` and `ClusterTool`. Creation is split between the Consensus Module and the Clustered Service. [src: aeron-cluster/counters]
 
 Counter-name suffix pattern (from the sample): names carry `clusterId=<n>` (and `serviceId=<n>` for container counters); first counter in each group also carries `version=1.47.0 commit=4374d82ead+guilty` (the sample build). The page's tables show only the base names. Archive counters carry `archiveId=<n>`.
 
-The source page does **not** give counter **type ids** (the `typeId` in a counter's metadata) and gives descriptions for only some counters. Where the sample shows a value, the semantics are my annotation and labelled (DERIVED/OUTSIDE-SOURCE).
+The sample below shows allocation ids from one driver process. A stable lookup uses the counter type id and the metadata key, including cluster id and, where relevant, service id. Sample values are a single observation.
 
 ### 3.1 Consensus Module counters
 
@@ -264,14 +373,14 @@ Unless stated otherwise, created in **`ConsensusModule.Context.conclude()`**. [s
 | Counter name (base) | Sample id (leader, 1.47.0) | Sample value | Description |
 |---|---|---|---|
 | Cluster Errors | 55 | 0 | (no description on page). Sample label: `Cluster Errors - clusterId=0 version=1.47.0 commit=4374d82ead+guilty`. Count of errors recorded in the error log (DERIVED from name) |
-| Consensus Module state | 56 | 1 | (no description). Value 1 on a running leader (DERIVED; numeric enum not on page - (OUTSIDE-SOURCE: ConsensusModule.State, 1 = ACTIVE)) |
-| Cluster election state | 57 | 17 | (no description). 17 on the sample leader (DERIVED; ElectionState numeric mapping not on page - OUTSIDE-SOURCE: 17 corresponds to CLOSED, i.e. election finished; UNVERIFIED) |
+| Consensus Module state | 56 | 1 | ACTIVE (ConsensusModule.State). |
+| Cluster election state | 57 | 17 | CLOSED, a completed election. |
 | Cluster election count | 58 | 1 | (no description) |
 | Cluster leadership term id | 59 | 0 | **The current leadership term that the member is in.** Updated: in `LEADER_INIT`; when replaying a `NewLeadershipTermEvent`; on Election complete (for followers); and after loading a snapshot |
-| Cluster node role | 60 | 2 | (no description). 2 for the leader (DERIVED from page statement that this sample is a leader; OUTSIDE-SOURCE: Cluster.Role FOLLOWER=0, CANDIDATE=1, LEADER=2) |
+| Cluster node role | 60 | 2 | LEADER (Cluster.Role). |
 | Cluster commit-pos | 61 | 1,408 | **The Raft Commit position, pointing to the end of the last committed message.** Sample label `Cluster commit-pos: - clusterId=0` (note the stray colon in the sample name). 1,408 equals the position of the snapshot in the example log (DERIVED coincidence) |
 | Cluster control toggle | 62 | 1 | **Set by `ClusterTool` to toggle the cluster into a different state, such as SUSPEND, RESUME or SNAPSHOT (this is how snapshots are triggered).** States defined in `ToggleState` (https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterControl.java#L43) |
-| Node control toggle | 63 | 1 | **Currently only used to replicate standby snapshots (an Aeron Premium feature)** |
+| Node control toggle | 63 | 1 | Open-source NodeControl type id 233. Its standby-snapshot replication action is local to the node. |
 | Cluster snapshot count | 64 | 0 | (no description) |
 | Cluster timed out client count | 65 | 0 | (no description). Count of client sessions timed out by the CM (DERIVED from name; relates to keepalive in section 1) |
 | Cluster standby snapshots received (if enabled) | - (absent in sample) | - | (no description). Only created if standby snapshots are enabled; not present in the AeronStat sample |
@@ -500,7 +609,6 @@ Observations (DERIVED):
 
 ### 4.1 Tools overview page
 
-- Status on page: `todo: work in progress`; an open question on the page: does it help to show the files that the tools work on on the overview diagram?
 - **ClusterTool is the only thing that uses `ClusterControlAdapter`.**
 - `ClusterControlAdapter` is given:
   - a **Subscription** to `controlChannel` and `serviceStreamId`;
@@ -515,7 +623,6 @@ Observations (DERIVED):
 - ClusterTool **sends requests** to the CM via its CM Publication and **receives responses on the Service Subscription**.
 - While ClusterTool is running, **both ClusterTool and the Clustered Service receive the same Service-stream messages** from the CM, but each cares about a **different, mutually exclusive set** of messages.
 - Because ClusterTool only needs the IPC channel and stream ids from `cluster-mark.dat`, it must run on the **same machine** with access to the cluster dir and Media Driver (DERIVED; consistent with the shared-memory requirement).
-- Todo on page: maybe move the list of actions here from messages/log.md.
 
 Commands/output named in the cluster pages:
 
@@ -525,17 +632,59 @@ Commands/output named in the cluster pages:
 | (ClusterTool request: toggle control) | counters | sets `Cluster control toggle` to SUSPEND / RESUME / SNAPSHOT (`ToggleState`, `ClusterControl.java#L43`). This is how a snapshot is triggered |
 | (ClusterTool member queries) | tools | answered via `ClusterMembersResponse` / `ClusterMembersExtendedResponse` on the Service stream |
 
-The source does not list the full ClusterTool command set (e.g. `describe`, `pid`, `list-members`, `snapshot`, `suspend`, `resume`...). (OUTSIDE-SOURCE: ClusterTool has such subcommands; not verified here.)
+#### Registered ClusterTool commands
+
+[official: ClusterTool.java:130–218 @1.47.0]
+
+| command | description |
+|---|---|
+| describe | prints all descriptors in the mark file(s) |
+| pid | prints PID of cluster component |
+| recovery-plan `<service count>` | prints recovery plan |
+| recording-log | prints recording log |
+| sort-recording-log | reorder entries to match in-memory order |
+| seed-recording-log-from-snapshot | new recording log from latest valid snapshot (term base/log positions zero; old saved as recording.log.bak) |
+| errors | prints Aeron and cluster component error logs |
+| list-members | leader memberId, active and passive members |
+| backup-query `[delay]` | get or set time of next backup query |
+| invalidate-latest-snapshot | mark latest snapshot invalid so previous loads |
+| snapshot | triggers snapshot on leader |
+| suspend / resume | suspend / resume appending to log |
+| shutdown | orderly stop with snapshot |
+| abort | stop without snapshot |
+| describe-latest-cm-snapshot | contents of latest valid CM snapshot |
+| is-leader | exit code 0 if leader (active leader in closed election), 1 if not, -1 if no mark file |
+System props: `aeron.cluster.tool.timeout` (default 0), `aeron.cluster.tool.delay`, `aeron.cluster.tool.replay.channel` (default aeron:ipc), `aeron.cluster.tool.replay.stream.id` (default 103).
+
+The `standby-snapshot` name appears in the 1.47.0 usage comment. It is absent from the registered ClusterTool command map.
 
 ### 4.3 Cluster Backup
 
-The `cluster-backup` page contains only: `todo: could do with a bit more content`. **The source gives no facts about Cluster Backup behaviour or states** - there is nothing to report beyond the existence of the page. (OUTSIDE-SOURCE: `ClusterBackup` is an Aeron class that mirrors a cluster's Log and snapshots from a live cluster into a backup node's Archive; not described by the source.)
+ClusterBackup queries a live cluster and replicates the latest snapshots and log into its own Archive. It updates its local RecordingLog so the backup can be used for recovery. The agent retries from RESET_BACKUP if progress stalls or an error occurs. [official: ClusterBackup.java and ClusterBackupAgent.java @1.47.0]
 
 ---
 
+#### Backup states and configuration
+
+[official: ClusterBackup.java:89–139,192–207 and Configuration @1.47.0]
+
+BACKUP_QUERY 0 → SNAPSHOT_RETRIEVE 1 → LIVE_LOG_RECORD 2 → LIVE_LOG_REPLAY 3 → UPDATE_RECORDING_LOG 4 → BACKING_UP 5. RESET_BACKUP 6 retries after failure. CLOSED 7 is terminal.
+
+| property | default |
+|---|---|
+| aeron.cluster.backup.catchup.endpoint | Explicit value, otherwise derived from the configured members, local member id and member endpoints when available; otherwise null |
+| aeron.cluster.backup.catchup.channel | `aeron:udp?alias=backup\|cc=cubic\|so-sndbuf=512k\|so-rcvbuf=512k\|rcv-wnd=512k` |
+| aeron.cluster.backup.interval | 1 hour |
+| aeron.cluster.backup.response.timeout | 5 s |
+| aeron.cluster.backup.progress.timeout | 10 s |
+| aeron.cluster.backup.cool.down.interval | 30 s |
+| aeron.cluster.backup.source.type | ANY (choices: ANY, LEADER, FOLLOWER) |
+| cluster.backup.initial.replay.start | BEGINNING (ReplayStart) |
+Backup mark file uses componentType BACKUP(3); a CM can start on a BACKUP mark file (ClusterMarkFile type check). ClusterTool `backup-query [delay]` reads/sets next query deadline stored in the backup query deadline counter.
+
 ## 5. Standby snapshots (touchpoints with this chapter)
 
-Premium-only (not documented in detail in this chapter's pages): the `Node control toggle` counter is "currently only used to replicate standby snapshots (an Aeron Premium feature)"; `Cluster standby snapshots received (if enabled)` is the corresponding CM counter. (From the neighbouring snapshots page, summarized by the group gist: a RecordingLog entry type for standby snapshots carries the standby Archive channel; a `NodeControl` utility sets a flag in that member's `cnc.dat` to trigger replication.) [src: aeron-cluster/counters; gist cluster-core]
+StandbySnapshotReplicator and NodeControl are present on the open-source member. A receiving member can enable `aeron.cluster.accept.standby.snapshots`; the feature is off by default. STANDBY_SNAPSHOT entries include the remote Archive endpoint. The standby member itself is supplied by Aeron Premium. [official: ConsensusModule.java; NodeControl.java; StandbySnapshotReplicator.java; RecordingLog.java @1.47.0]
 
 ## 6. Troubleshooting map (DERIVED from the above)
 
@@ -555,11 +704,11 @@ Premium-only (not documented in detail in this chapter's pages): the `Node contr
 ## Expert FAQ
 
 1. **Does the cluster client reconnect automatically if its connection is lost?** No. It follows leader changes caused by an Election automatically (as long as it keeps polling Egress), but if the connection is lost it does not reconnect; application code must create a new `AeronCluster` via `connect()`.
-2. **What happens if a client connects to a follower?** AsyncConnect sends the `SessionConnectRequest` to the first Ingress Publication that connects; a follower replies with a `SessionEvent` with EventCode `REDIRECT` carrying the `leaderMemberId` and endpoints. The client updates all Ingress endpoints, drops its Ingress Publications, creates one to the leader and goes back to `AWAIT_PUBLICATION_CONNECTED`.
-3. **What are the AsyncConnect states in order?** `CREATE_EGRESS_SUBSCRIPTION`, `CREATE_INGRESS_PUBLICATIONS`, `AWAIT_PUBLICATION_CONNECTED`, `SEND_MESSAGE`, `POLL_RESPONSE`, `CONCLUDE_CONNECT`. Deviations: Challenge sends it back to `SEND_MESSAGE`; REDIRECT sends it back to `AWAIT_PUBLICATION_CONNECTED`.
+2. **What happens if a client connects to a follower?** REDIRECT gives the leader member id and endpoint map. The client keeps a publication already created for that leader or creates one, closes other publications, and returns to AWAIT_PUBLICATION_CONNECTED.
+3. **What are the AsyncConnect states in order?** CREATE_EGRESS_SUBSCRIPTION, CREATE_INGRESS_PUBLICATIONS, AWAIT_PUBLICATION_CONNECTED, SEND_MESSAGE, POLL_RESPONSE, CONCLUDE_CONNECT, DONE. A challenge returns to SEND_MESSAGE; a redirect returns to AWAIT_PUBLICATION_CONNECTED.
 4. **Which SessionEvent EventCodes does the client handle?** `OK` (-> CONCLUDE_CONNECT), `AUTHENTICATION_REJECTED` and `ERROR` (throw an exception), `REDIRECT` (reconnect to the leader).
 5. **What values does a successful connect return?** `clusterSessionId` (to be included in all Ingress messages), `leadershipTermId`, `leaderMemberId`; plus the Ingress Publication and Egress Subscription inside the `AeronCluster`.
-6. **What happens to the Ingress publications to followers?** They are closed at CONCLUDE_CONNECT (and on REDIRECT all existing ones are disconnected and one is created for the leader).
+6. **What happens to the Ingress publications to followers?** Redirect retains or creates the leader publication and closes the others. A successful CONCLUDE_CONNECT also closes any remaining unused publications.
 7. **How many Ingress publications does a client create?** One per cluster member if the Ingress channel is unicast (from `ingressEndpoints`), one if multicast.
 8. **Exclusive or concurrent Ingress publications?** Default `ExclusivePublication`; can be configured to `ConcurrentPublication` so several threads can publish.
 9. **What is the format of the ingress endpoints string?** `0=<host>:<port>,1=<host>:<port>,2=<host>:<port>` where the ports are the members' **Ingress** ports.
@@ -578,7 +727,7 @@ Premium-only (not documented in detail in this chapter's pages): the `Node contr
 22. **What is the service mark file called?** `cluster-mark-service-<serviceId>.dat`, e.g. `cluster-mark-service-0.dat`; same structure as `cluster-mark.dat`; one per service id (0,1,2...).
 23. **Can the CM and service `clusterDir` differ?** Yes; the tutorial uses the same `cluster` dir but they can be different.
 24. **Why does `recording.log` exist if the Archive has a catalog?** The Archive catalog doesn't know what is in each Recording. `recording.log` tells the CM which Recording is the Log, where each leadership term starts/ends, and which Recordings are snapshots (to find the latest one).
-25. **What fields does a recording.log Entry have?** recordingId, leadershipTermId, termBaseLogPosition, logPosition, timestamp, serviceId, type (TERM|SNAPSHOT), isValid, entryIndex.
+25. **What fields does a recording.log entry have?** Recording id, term id, term base, log position, timestamp, service id and entry type with an invalid bit. Only standby snapshots store an Archive endpoint. Entry index is assigned while reading the file.
 26. **What does serviceId -1 mean?** The null value: the entry is for the Consensus Module (snapshot) or a term, not a specific Clustered Service. Service 0 = `serviceId=0`.
 27. **Why is logPosition -1 on the last TERM entry?** The term is still active; it is filled in when the next leadership term entry is added. In the example, entry 0's logPosition became 1504 when entry 3 (term 1, termBaseLogPosition 1504) was added.
 28. **Do different leadership terms use different recordings?** No - all terms share the Log Recording (recordingId 0 in the example, reused in rows 0 and 3). Each snapshot component gets its own Recording (ids 1,2 then 3,4).
@@ -589,14 +738,14 @@ Premium-only (not documented in detail in this chapter's pages): the `Node contr
 33. **How is a snapshot triggered at counter level?** ClusterTool sets `Cluster control toggle` to SNAPSHOT (other states SUSPEND, RESUME; enum `ToggleState`). `Cluster snapshot count` tracks how many were taken.
 34. **When is `Cluster leadership term id` updated?** In `LEADER_INIT`, when replaying a `NewLeadershipTermEvent`, on Election complete (for followers), and after loading a snapshot.
 35. **What is the `Cluster recovery: leadershipTermId=...` counter?** A temporary `RecoveryState` counter created in `ConsensusModuleAgent.onStart()` to pass recovery data to the Clustered Service(s).
-36. **What is the `Node control toggle` counter?** Currently used only to replicate standby snapshots (Aeron Premium).
+36. **What is the node control toggle counter?** Counter type 233 controls node-local actions including standby snapshot replication. The cluster-wide action counter has type 202.
 37. **What are the DutyCycleStallTracker counters?** For the CM: `Cluster max cycle time in ns` and `Cluster work cycle time exceeded count: threshold=...ns`; for the service: `Cluster container max cycle time in ns` and `Cluster container work cycle time exceeded count: threshold=...ns`. Sample threshold 1,000,000,000 ns.
 38. **Which counters does a Clustered Service create?** `Cluster Container Errors - clusterId=... serviceId=...`, `Cluster container max cycle time in ns`, `Cluster container work cycle time exceeded count: threshold=...ns`, `Clustered service max snapshot duration in ns`, `Clustered service max snapshot duration exceeded count: threshold=...ns`.
 39. **How can you tell from AeronStat that a node is the leader?** Page: counters 120-126 are Publication/Sender counters for the Log (stream 100) and 126/127 are the Archive receiving it. Also node role = 2 in the sample.
-40. **Why are counter ids 90-94 missing in the sample?** The source sample jumps from 89 to 95; the page doesn't explain (likely trimmed or counters freed - UNVERIFIED).
+40. **Can a missing sample allocation id identify a missing counter type?** The allocation id only indexes that driver’s counter buffer. Use the type id and key of allocated records.
 41. **How does ClusterTool talk to the CM?** Via IPC: it finds channel, CM streamId and service streamId in `cluster-mark.dat`, creates a ConcurrentPublication to the CM and a Subscription on the Service stream sharing the Clustered Service's IPC log buffers; requests go to the CM, responses come back on the service stream. Both ClusterTool and the Clustered Service see the same service messages but act on mutually exclusive subsets.
 42. **What is ClusterControlAdapter?** The adapter ClusterTool uses (and only ClusterTool): a Subscription on `controlChannel`/`serviceStreamId` (from the MarkFileHeader) plus a listener for `ClusterMembersResponse` and `ClusterMembersExtendedResponse`.
-43. **What does Cluster Backup do per the source?** Nothing is documented; the page is a todo stub.
+43. **What does ClusterBackup do?** It copies snapshots and log data to a local Archive and maintains a local recording log for recovery.
 44. **Which AeronStat command prints counters once?** `java -cp aeron-all/build/libs/aeron-all-*.jar -Daeron.dir=<driver dir> ${ADD_OPENS} io.aeron.samples.AeronStat watch=false` with ADD_OPENS=`--add-opens java.base/jdk.internal.misc=ALL-UNNAMED --add-opens java.base/java.util.zip=ALL-UNNAMED`.
 45. **What are the Log channel parameters in the sample?** `aeron:udp?term-id=0|term-length=2m|tags=67,66|term-offset=0|control-mode=manual|ssc=false|init-term-id=0|alias=log` with 2 destinations (`mdc-num-dest: 2`), 2 flow-control receivers.
 46. **Where are Clustered Service files located?** In `clusterDir` of the ClusteredServiceContainer Context.
@@ -610,7 +759,7 @@ Premium-only (not documented in detail in this chapter's pages): the `Node contr
 | Ingress channel | `aeron:udp` or multicast |
 | Ingress endpoints | `0=<host>:<port>,1=<host>:<port>,2=<host>:<port>` |
 | Default Ingress publication | ExclusivePublication (ConcurrentPublication configurable) |
-| AsyncConnect states | CREATE_EGRESS_SUBSCRIPTION -> CREATE_INGRESS_PUBLICATIONS -> AWAIT_PUBLICATION_CONNECTED -> SEND_MESSAGE -> POLL_RESPONSE -> CONCLUDE_CONNECT |
+| AsyncConnect | CREATE_EGRESS_SUBSCRIPTION (−1), CREATE_INGRESS_PUBLICATIONS (0), AWAIT_PUBLICATION_CONNECTED (1), SEND_MESSAGE (2), POLL_RESPONSE (3), CONCLUDE_CONNECT (4), DONE (5) |
 | EventCodes handled | OK, AUTHENTICATION_REJECTED, ERROR, REDIRECT |
 | Connect result | clusterSessionId, leadershipTermId, leaderMemberId |
 | Auto-reconnect | No (follows leader changes only) |
@@ -620,7 +769,7 @@ Premium-only (not documented in detail in this chapter's pages): the `Node contr
 | Transient files | cnc.dat, loss-report.dat, log buffers (deleted at Media Driver start) |
 | Persistent | Archive Recordings (log segments, snapshots), archive.catalog, archive-mark.dat |
 | recording.log fields | recordingId, leadershipTermId, termBaseLogPosition, logPosition, timestamp, serviceId, type, isValid, entryIndex |
-| recording.log types | TERM, SNAPSHOT; serviceId -1 = null; active term logPosition = -1 |
+| recording.log | 64-byte alignment, TERM 0, SNAPSHOT 1, STANDBY_SNAPSHOT 2; CM service id −1; an uncommitted term log position is −1 |
 | Example snapshot positions | 1408 (term 0), 4960 (term 1); term 0 ended at 1504 |
 | Key CM counters (sample id) | Errors 55, CM state 56, election state 57, election count 58, term id 59, node role 60, commit-pos 61, control toggle 62, node control toggle 63, snapshot count 64, timed-out clients 65, max cycle 66, cycle exceeded 67, max snapshot duration 68, snapshot exceeded 69 |
 | Key service counters (sample id) | errors 75, max cycle 76, cycle exceeded 77, snapshot max 78, snapshot exceeded 79 |
@@ -628,6 +777,9 @@ Premium-only (not documented in detail in this chapter's pages): the `Node contr
 | Heartbeat counters | 40 archive (id=1), 54 consensus-module-0-0 (id=17), 74 clustered-service-0-0 (id=37) |
 | AppendPosition | Archive `rec-pos` counter (sample id 127) |
 | Cycle-time threshold in sample | 1000000000 ns |
-| ToggleState | SUSPEND, RESUME, SNAPSHOT (ClusterControl.java#L43) |
+| ClusterControl.ToggleState | INACTIVE 0, NEUTRAL 1, SUSPEND 2, RESUME 3, SNAPSHOT 4, SHUTDOWN 5, ABORT 6, STANDBY_SNAPSHOT 7 |
 | ClusterTool | uses mark file's control channel + CM streamId + service streamId; IPC publication to CM, subscription on service stream; `recording-log` prints recording.log |
-| Cluster Backup | undocumented in source (stub) |
+| ClusterBackup | Copies snapshots and log to local Archive. States BACKUP_QUERY 0 through CLOSED 7. |
+| Redirect | Reuse or create leader publication and close others. Continue AWAIT_PUBLICATION_CONNECTED. |
+| Default timeouts | Client connect 5 s; server session inactivity 10 s |
+| Node state | 8-byte file prefix followed by 16-byte record headers (schema 112); candidate term frame at offset 8 |
