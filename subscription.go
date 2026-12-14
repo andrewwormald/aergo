@@ -45,6 +45,10 @@ type Subscription struct {
 	// Both are handed to the handler, which is why the contract above
 	// says they are only valid for the duration of the call.
 	headerScratch Header
+
+	// roundRobin is the image Poll starts at next. Like headerScratch it is
+	// owned by the polling goroutine (a Subscription is polled by one).
+	roundRobin int
 }
 
 func newSubscription(conductor *Conductor, corrID int64, state *subscriptionState) *Subscription {
@@ -72,8 +76,19 @@ func (s *Subscription) Poll(handler FragmentHandler, fragmentLimit int) int {
 		return 0
 	}
 
+	// Start at a different image on each call, as Java does, so that an image
+	// that always has a full fragmentLimit of messages cannot starve the rest.
+	images := *snap
+	n := len(images)
+	start := s.roundRobin
+	s.roundRobin++
+	if start >= n {
+		s.roundRobin, start = 1, 0
+	}
+
 	totalFragments := 0
-	for _, img := range *snap {
+	for i := 0; i < n; i++ {
+		img := images[(start+i)%n]
 		if img.LogBuffers == nil {
 			continue
 		}
@@ -106,6 +121,24 @@ func (s *Subscription) pollImage(img *Image, handler FragmentHandler, limit int)
 
 	offset := termOffset
 	fragments := 0
+
+	// Advance and publish the position even if the handler panics, as Java's
+	// Image.poll does in a finally: the fragments the handler has finished
+	// with, and the one it panicked on, are consumed. Without this a panic
+	// that is recovered further up leaves the position behind, and the next
+	// Poll delivers all of them again (and the publisher is not told they were
+	// read). Unlike Java, which catches the exception and goes on, the panic
+	// is not swallowed: it continues up to the caller. This also advances the
+	// position when the walk ends normally, crossing a term boundary on
+	// padding alone (fragments == 0 but the offset moved) and publishing every
+	// advance to the driver's subscriber position counter so flow control does
+	// not stall the publication.
+	defer func() {
+		if offset > termOffset {
+			img.updatePosition(position + int64(offset-termOffset))
+		}
+	}()
+
 	for fragments < limit && offset < capacity {
 		frameLen := term.GetInt32Volatile(offset + FrameLengthOffset)
 		if frameLen <= 0 {
@@ -124,35 +157,27 @@ func (s *Subscription) pollImage(img *Image, handler FragmentHandler, limit int)
 			break
 		}
 		aligned := align(frameLen, DataFrameHeaderLen)
+		frameOffset := offset
+		offset += aligned // before the handler: a frame that panics is consumed
 
-		if term.GetInt16(offset+FrameTypeOffset) != FrameTypePadding {
+		if term.GetInt16(frameOffset+FrameTypeOffset) != FrameTypePadding {
 			// The handler gets a view straight into the log, as Java's
 			// FragmentHandler does, so the payload is not copied unless the
 			// handler copies it. The header is reused across fragments. Both
 			// are valid only for the duration of the call.
 			s.headerScratch = Header{
 				FrameLength:   frameLen,
-				Flags:         term.GetUint8(offset + FrameFlagsOffset),
-				SessionID:     term.GetInt32(offset + FrameSessionIDOff),
-				StreamID:      term.GetInt32(offset + FrameStreamIDOff),
-				TermID:        term.GetInt32(offset + FrameTermIDOff),
-				TermOffset:    term.GetInt32(offset + FrameTermOffsetOff),
-				ReservedValue: term.GetInt64(offset + FrameReservedValueOff),
-				Position:      termStart + int64(offset) + int64(aligned),
+				Flags:         term.GetUint8(frameOffset + FrameFlagsOffset),
+				SessionID:     term.GetInt32(frameOffset + FrameSessionIDOff),
+				StreamID:      term.GetInt32(frameOffset + FrameStreamIDOff),
+				TermID:        term.GetInt32(frameOffset + FrameTermIDOff),
+				TermOffset:    term.GetInt32(frameOffset + FrameTermOffsetOff),
+				ReservedValue: term.GetInt64(frameOffset + FrameReservedValueOff),
+				Position:      termStart + int64(offset),
 			}
-			handler(term.Slice(offset+DataFrameHeaderLen, frameLen-DataFrameHeaderLen), &s.headerScratch)
 			fragments++
+			handler(term.Slice(frameOffset+DataFrameHeaderLen, frameLen-DataFrameHeaderLen), &s.headerScratch)
 		}
-
-		offset += aligned
-	}
-
-	// Advance even when only padding was consumed (fragments == 0 but the
-	// offset moved) so the reader can cross a term boundary. Every advance is
-	// also published to the driver's subscriber position counter so flow
-	// control does not stall the publication.
-	if offset > termOffset {
-		img.updatePosition(position + int64(offset-termOffset))
 	}
 
 	return fragments

@@ -410,11 +410,11 @@ func TestTryClaim_WriteDirectlyThenCommit(t *testing.T) {
 		buf[i] = byte(i)
 	}
 
-	// Before Commit, the frame length is still 0 (uncommitted) so a
-	// subscriber must not observe it.
+	// Before Commit, the frame length is the negative of the frame's length
+	// (claimed, as in Java) so a subscriber must not observe it as a frame.
 	term := lb.Term(0)
-	if got := term.GetInt32Volatile(FrameLengthOffset); got != 0 {
-		t.Fatalf("frame length before commit: got %d, want 0", got)
+	if got, want := term.GetInt32Volatile(FrameLengthOffset), -(DataFrameHeaderLen + int32(offerTestPayloadLen)); got != want {
+		t.Fatalf("frame length before commit: got %d, want %d", got, want)
 	}
 
 	claim.Commit()
