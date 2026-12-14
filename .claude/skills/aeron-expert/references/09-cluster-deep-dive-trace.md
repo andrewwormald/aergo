@@ -13,8 +13,6 @@ Caveats: items marked [INFERENCE] by the analysts are guesses; the property name
 
 # Trace part 1: Step 1: cluster start, leadershipTermId 0
 
-# dd1: Start the cluster (leadershipTermId 0) - analysis of trace 17:12:58.456 -> 17:13:00.077
-
 Cast: node-0 (member 0, becomes FOLLOWER), node-1 (member 1, becomes LEADER), node-2 (member 2, FOLLOWER). Service = BasicAuctionClusteredService (io.aeron.samples.cluster.tutorial). No client messages and no snapshots appear in this slice; the 2 clients are started in a later step. All times 17:12:58.xxx unless stated.
 
 ## A. Phase-by-phase narrative
@@ -77,7 +75,7 @@ Followers only start recording after a delay of ~100 ms (node-0 .642, node-2 .64
 
 ## B. Message catalogue
 
-(Examples are verbatim from raw file dd1.md; stack frames omitted.)
+These examples quote the original trace with the stack frames omitted.
 
 ### Archive control protocol (CM <-> Archive, IPC)
 1. AuthConnectRequest - CM -> Archive, stream 10 (ARCHIVE_REQ). Example:
@@ -165,9 +163,7 @@ Other IDs: logSessionId=464720373, recording sourceIdentity `127.0.0.1:51128`, l
 
 # Trace part 2: Steps 2-5: clients connect, FOLLOWER(0) killed, more activity
 
-# dd2 analysis: scenario steps 2-5 (client start, kill FOLLOWER(0), more client activity)
-
-Source: dd2.md / dd2-events.md. Trace window 17:13:00.276 to 17:13:06.201. Cluster is `leadershipTermId=0`, members LEADER(1) node-1, FOLLOWER(0) node-0, FOLLOWER(2) node-2. The app is the Aeron sample `BasicAuctionClusteredService` / `BasicAuctionClusterClient` (from stack traces). Clients are named client-A and client-B, and the payload `customerId` is 1 for client-A and 2 for client-B.
+Trace window 17:13:00.276 to 17:13:06.201. Cluster is `leadershipTermId=0`, members LEADER(1) node-1, FOLLOWER(0) node-0, FOLLOWER(2) node-2. The app is the Aeron sample `BasicAuctionClusteredService` / `BasicAuctionClusterClient` (from stack traces). Clients are named client-A and client-B, and the payload `customerId` is 1 for client-A and 2 for client-B.
 
 Note: this slice does not contain "step 2" (Members line) as separate events. The slice starts at "3) Start 2 clients" and the section headers "4) Kill FOLLOWER(0)" and "5) Wait for more client activity" appear inline. The trace has no leader election, timeout, or term-change events. Everything stays in leadershipTermId=0.
 
@@ -235,7 +231,7 @@ Bids alternate between the two clients. Final committed position in the slice: 2
 ---------------------------------------------------------------------
 ## B. MESSAGE CATALOGUE (new in this slice)
 
-All payload text below is verbatim from dd2.md.
+The payloads below come from the original trace.
 
 ### B1. SessionConnectRequest
 - Direction: client -> cluster member (client-A first sends to node-2, then to node-1 after redirect).
@@ -377,9 +373,7 @@ Other constants: `version=768` (cluster client protocol), `version=68352` (archi
 
 # Trace part 3: Steps 6-11: restart node-1/node-2 at term 1, 60 s canvass, new clients, stop
 
-# dd3: steps 6-11 (stop without snapshot, restart node-1/node-2 at leadershipTermId 1, 60s canvass wait, 2 clients, stop)
-
-Source: dd3.md / dd3-events.md. Every value below is quoted from the trace; items marked [INFERENCE] are not stated in the trace. Times are 17:13:06 to 17:14:14 on the trace clock. Node-0 is offline throughout. Ports seen in the payload channels: node-0 = localhost:9003, node-1 = localhost:9103 (shown as the target of node-2's messages), node-2 = localhost:9203 (shown as the target of node-1's messages). All consensus traffic is on stream 108 with `term-length=64k`.
+The values below come from the original trace. Passages marked [INFERENCE] give interpretation. Times are 17:13:06 to 17:14:14 on the trace clock. Node-0 is offline throughout. Ports seen in the payload channels: node-0 = localhost:9003, node-1 = localhost:9103 (shown as the target of node-2's messages), node-2 = localhost:9203 (shown as the target of node-1's messages). All consensus traffic is on stream 108 with `term-length=64k`.
 
 ---------------------------------------------------------------------
 ## A. NARRATIVE
@@ -647,9 +641,7 @@ All on stream 108, channel `aeron:udp?endpoint=localhost:<port>|term-length=64k`
 
 # Trace part 4: Steps 13-16: restart at term 2 (leader flips to node-2)
 
-# dd4 slice: steps 13-16 (+ header of 17) -- restart at leadershipTermId 2, leader flips to node-2
-
-Scope note: dd4.md starts at the heading "13)" and ends at the heading "17) Start node-2 and node-1 (leadershipTermId 3)" with NO events under 17 (nor 18). So the slice really covers: 13 (restart, wait 60s, election, node-2 becomes leader), 14 (Members: LEADER(2), FOLLOWER(1)), 15 (2 clients), 16 (stop without snapshot). Step 12 (the restart command itself) is not in the file; the restart is visible from the first lines (17:14:16.573). The leadershipTermId 3 restart and its 60s wait are NOT in this slice, so the table has no term-3 data. node-0 is never started; no trace line is ever sent to or from node-0 in this slice.
+This section starts at the heading "13)" and ends at the heading "17) Start node-2 and node-1 (leadershipTermId 3)" with NO events under 17 (nor 18). So the slice really covers: 13 (restart, wait 60s, election, node-2 becomes leader), 14 (Members: LEADER(2), FOLLOWER(1)), 15 (2 clients), 16 (stop without snapshot). Step 12 (the restart command itself) is not in the file; the restart is visible from the first lines (17:14:16.573). The leadershipTermId 3 restart and its 60s wait are NOT in this slice, so the table has no term-3 data. node-0 is never started; no trace line is ever sent to or from node-0 in this slice.
 
 ---------------------------------------------------------------------
 ## A. Narrative (in order; times 17:14-17:15)
@@ -827,9 +819,7 @@ Timeouts seen: canvass ~60 s (59.999 / 59.998 s); candidate-ballot wait ~1.004 s
 
 # Trace part 5: Steps 17-20: restart node-1/node-2 at term 3
 
-# dd5a: first half of final section (steps 18-22), node-1/node-2 restart at leadershipTermId 3
-
-IMPORTANT SCOPE NOTE: the dd5a slice (17:15:23.853 to 17:16:29.336) contains NO node-0 activity (the single "node-0" grep hit is the heading text "Start node-0 (leadershipTermId 3)" at step 21, line 868 of dd5a-events.md, which is followed only by node-1/node-2/client lines until the slice ends at 17:16:29.336). Everything about node-0 actually rejoining (RecoveryPlan, canvass, catch-up) must come from dd5b. What dd5a DOES show is: (a) the restart of node-2 and node-1 into leadershipTermId 3 after a full-cluster stop with no snapshot, including the 60 s wait in CANVASS because member 0 is absent; (b) what the 2-node cluster's state looks like (the "before" picture) when node-0 is about to arrive: log position 6400, term 3, termBaseLogPosition 5280, and what node-0 is missing (terms 0,1,2,3 worth of log).
+This part of the trace (17:15:23.853 to 17:16:29.336) shows activity from node-1, node-2, and the clients. Node-0’s startup events appear in the next part. This section covers (a) the restart of node-2 and node-1 into leadershipTermId 3 after a full-cluster stop with no snapshot, including the 60 s wait in CANVASS because member 0 is absent; (b) what the 2-node cluster's state looks like (the "before" picture) when node-0 is about to arrive: log position 6400, term 3, termBaseLogPosition 5280, and what node-0 is missing (terms 0,1,2,3 worth of log).
 
 Step headings in this slice: "18) Wait 60 seconds for node-2 and node-1 to timeout waiting for FOLLOWER(0)", "19) Members: LEADER(1), FOLLOWER(2)", "20) Start 2 clients", "21) Start node-0 (leadershipTermId 3)", "22) Wait 5 secs for it to join and catch up".
 
@@ -932,7 +922,7 @@ Timeline summary of the 2-node election (all 17:15-17:16):
 - "21) Start node-0 (leadershipTermId 3)" is printed between 17:16:29.000 (node-1 SessionMessageHeader LOG append) and 17:16:29.003. "22) Wait 5 secs for it to join and catch up" is printed after 17:16:29.020 and before 17:16:29.203. The slice ends with client-B corr 3 price 220 at 29.336. So at the moment node-0 is started the cluster state is exactly: leader node-1, follower node-2, leadershipTermId=3, termBaseLogPosition=5280, commit/append position=6400, log recording 0 with terms 0(base 0), 1(base 2848), 2(base 4064), 3(base 5280).
 
 ---------------------------------------------------------------------
-## B. MESSAGE CATALOGUE (new message types in this slice, verbatim payloads from dd5.md)
+## B. MESSAGE CATALOGUE (new message types in this slice, payloads from the original trace)
 
 Format: timestamp, line, stream/channel, payload.
 
@@ -1069,7 +1059,7 @@ payload: controlSessionId=190436536|correlationId=78|recordingId=0|subscriptionI
 ---------------------------------------------------------------------
 ## C. INSIGHTS
 
-1. This slice has no lagging-node catch-up in it. It shows a different but important scenario: a full 2-node restart after node-0 has been gone for several terms. What it shows about the multi-term gap is indirect: while node-0 is absent, terms 1, 2 and 3 were created by node-1/node-2 alone (term 1 base 2848, term 2 base 4064, term 3 base 5280), each started by a `NewLeadershipTermEvent` of 96 bytes written into the log. node-0, which was killed during term 0, therefore will have to learn about three term boundaries (2848, 4064, 5280) when it rejoins (details in dd5b).
+1. This slice has no lagging-node catch-up in it. It shows a different but important scenario: a full 2-node restart after node-0 has been gone for several terms. What it shows about the multi-term gap is indirect: while node-0 is absent, terms 1, 2 and 3 were created by node-1/node-2 alone (term 1 base 2848, term 2 base 4064, term 3 base 5280), each started by a `NewLeadershipTermEvent` of 96 bytes written into the log. node-0, which was killed during term 0, therefore will have to learn about three term boundaries (2848, 4064, 5280) when it rejoins (see part 6).
 2. Quorum math: a 3-node cluster elects a leader with only 2 members, but only after the startup canvass timeout (60 s in this trace: CANVASS began 17:15:24.216 and NOMINATE began 17:16:24.213). The 60 s is the price of one absent member at cold start; the cluster could not serve clients during it (client bids at 24.465, 24.799, ... were never processed; no log appends between 24.2 and 25.9).
 3. Election outcome is determined by log tuples (logLeadershipTermId=2, logPosition=5280), identical on both nodes, so the winner is determined by timing of the nominate -> candidate ballot, not by log length. Here node-1 won.
 4. In this restart, both members replay the full local log (position 0..5280) through both the CM (`onReplay*` callbacks: rebuilds sessions) and the service (`BoundedLogAdapter`, bounded by `maxLogPosition=5280`) because there is no snapshot (`snapshots=[]`). The replay produces "(mocked)" responses (not delivered to clients) while the service re-executes every bid. Replay duration for 5280 bytes of log: leader 25.378 -> 25.848 (~0.47 s, throttled by the sample service's "10 ms delay" per message), follower node-2 25.391 -> 25.885. This highlights why snapshots matter: recovery time scales with log length.
@@ -1079,14 +1069,12 @@ payload: controlSessionId=190436536|correlationId=78|recordingId=0|subscriptionI
 8. RecordingLog bookkeeping at term change: `appendTerm(leadershipTermId: 3, termBaseLogPosition: 5280)` plus `commitLogPosition(leadershipTermId: 2, logPosition: 5280)` - closing the previous term's commit position at the new term's base position (term 2: base 4064 -> commit 5280; term 3: base 5280). This pair is what lets a lagging node later be told "your last term ended at X".
 9. Message sizes: log entries are multiples of 32 bytes; session messages 96 bytes each in this app (positions step by 96: 5824 -> 5920 -> 6016 -> 6112 -> 6208 -> 6304 -> 6400); SessionOpenEvent 128 bytes (5568 -> 5696 -> 5824); NewLeadershipTermEvent 96 (5280 -> 5376); SessionCloseEvent 96/... (5376->5472->5568).
 10. Timing summary: node start to CANVASS ~46 ms (node-2 24.170 -> 24.216); canvass wait 60.0 s; NOMINATE -> CANDIDATE_BALLOT 126 ms (node-1: 24.244 -> 24.370), ballot ~1.0 s (24.370 -> 25.374); leader election-to-CLOSED 0.53 s (25.374 -> 25.906) of which replay 0.47 s; follower 0.53 s. Idle heartbeats: AppendPosition every 200 ms (follower), CommitPosition +2-3 ms after (leader).
-11. Before node-0 starts (step 21), the system is serving traffic at term 3 position 6400. Step 22's "wait 5s for it to join and catch up" starts at 17:16:29.0 and the slice ends 17:16:29.336; the node-0 events are all in dd5b.
+11. Before node-0 starts (step 21), the system is serving traffic at term 3 position 6400. Step 22's "wait 5s for it to join and catch up" starts at 17:16:29.0 and the slice ends 17:16:29.336; the node-0 events are all in part 6.
 
 
 ---
 
 # Trace part 6: Steps 21-22: node-0 rejoins at term 3 and catches up; steady state
-
-# dd5b — second half of final section (17:16:29.338 -> 17:16:33.888)
 
 Scope note: the slice opens with the 3-node cluster running with only LEADER(1) + FOLLOWER(2) (log at 6496), then node-0 is STARTed at 17:16:29.515 and is brought up to date. The slice ends at 17:16:33.888 (about 4.37 s after node-0 started; the "wait 5s" window is not fully included). Log positions advance in steps of 96 bytes per application message (6496 -> 6592 -> 6688 -> 6784 -> 6880 -> 6976 -> 7072 ...), with the two-client auction (customerId 1 = client-A, session 7; customerId 2 = client-B, session 8).
 
@@ -1175,7 +1163,7 @@ node-1 + node-2 keep serving clients while node-0 is electing: bids at 29.964 (c
 - Active clients: client-A (session 7, endpoint localhost:56020, customerId 1, bidsRemaining 89) and client-B (session 8, endpoint localhost:59330, customerId 2, bidsRemaining 89). Both ingress to node-1.
 - Terms recorded in node-0's RecordingLog: 0 (0-2848), 1 (2848-4064), 2 (4064-5280), 3 (5280-open).
 
-## B. MESSAGE CATALOGUE (verbatim payloads from dd5.md)
+## B. MESSAGE CATALOGUE (payloads from the original trace)
 
 Plain bids / commit / append (ordinary) are summarised only where new fields matter.
 

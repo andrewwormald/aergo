@@ -12,7 +12,7 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 1. Use the quick reference for common constants. Read the routed chapter for guards, field layouts, examples and provenance.
 2. Identify the relevant release. For an exact number or behavior, cite the implementation or schema at that release. For an inference, show how it follows from the source. Use the wiki for explanatory context and its versioned guidance.
 3. Use chapter 00 for the glossary and chapter 09 for the follower-offline trace. Interpret the trace with the corresponding chapter on the runtime or wire protocol and keep observations from the sample distinct from release-wide guarantees.
-4. Chapters 10–12 preserve the verification reports and supporting tables. The upstream implementation at the selected version resolves conflicts, including where these audit references predate a correction.
+4. Use the layout and configuration references for source-derived tables. Resolve version differences against the corresponding tagged implementation.
 5. Use `references/INDEX-source-pages.md` to find bundled example pages and source links. The follower-offline trace is distilled in chapter 09. If a question depends on an omitted event or payload, consult the original trace.
 
 ## Routing table
@@ -27,10 +27,11 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | Consensus Module & Clustered Service: duty cycles, sessions & auth/challenge, ingress->log, services, timers, cluster time, snapshots in CM/service | references/06-consensus-module-and-service.md |
 | Elections: every state, transitions, timeouts, voting rules, replication/catchup/replay, message-by-state matrix | references/07-elections.md |
 | Every cluster message with fields, stream ids per family, channels, SBE header, template ids | references/08-cluster-messages.md |
-| Historical verification reports and upstream source pointers | references/10-official-verification-errata.md |
-| Verification supplements: byte layouts (log buffer, frames, cnc.dat, catalog, mark files, recording.log), enums, SBE message table with offsets, state tables, command/event ids | references/11-official-supplements.md |
+| Source-derived byte layouts, file formats, enums, state tables, and command and event IDs | references/11-official-supplements.md |
 | Release configuration properties, defaults, env vars (C driver), counters, wiki-vs-code discrepancies | references/12-official-config-and-defaults.md |
 | Real traced example: 3 nodes, multiple leadership terms, follower offline then catching up (actual payloads/values) | references/09-cluster-deep-dive-trace.md |
+
+When updating a chapter’s quick reference, copy its revised rows into the corresponding section below and validate the skill metadata, reference paths, and tables.
 
 # Quick reference
 

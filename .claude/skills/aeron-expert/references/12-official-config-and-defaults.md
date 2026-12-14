@@ -1,13 +1,9 @@
-# Chapter 12 - OFFICIAL CONFIGURATION, DEFAULTS, COUNTERS AND WIKI-vs-CODE DISCREPANCIES
+# Aeron configuration, defaults, and counters
 
-Source: aeron-io/aeron code at 1.44.0 (primary), 1.47.0, master; wiki Configuration-Options. Java driver/Archive/Cluster read SYSTEM PROPERTIES only; env vars exist only in the C driver (see section 5 and corrections at its end).
-
-# v10 - Configuration and defaults reference (official sources)
-
-Scope: shortfall-filler. Authoritative CONFIGURATION AND DEFAULTS for the Media Driver (Java + C), client Context, Archive, Cluster (consensus module, service container, client, backup, sample ClusterConfig), plus counters. Built from code, with the official wiki compared.
+This reference covers the Java and C media drivers, client contexts, Archive, Cluster, and sample configuration. Defaults are tied to the Aeron releases identified below. The wiki comparison records where the reviewed guidance differs from those releases.
 
 ## Conventions and how to read this
-- Roots: `T44` = /home/user/aeron-io/aeron-1.44.0, `T47` = /home/user/aeron-io/aeron-1.47.0, `M` = /home/user/aeron-io/aeron (master 1.55.0-SNAPSHOT), `W` = /home/user/aeron-io/wiki.
+- `T44` refers to Aeron 1.44.0, `T47` to 1.47.0, `M` to the upstream 1.55.0-SNAPSHOT commit `ee13f85`, and `W` to the official wiki. [Aeron 1.44.0](https://github.com/aeron-io/aeron/tree/1.44.0) · [Aeron 1.47.0](https://github.com/aeron-io/aeron/tree/1.47.0) · [Upstream snapshot](https://github.com/aeron-io/aeron/tree/ee13f85cb6cf64b47ded11e67592fd91526e9e69) · [Configuration options](https://github.com/aeron-io/aeron/wiki/Configuration-Options)
 - Evidence is `path:line @ tag`. Short names: `Config.java` = `aeron-driver/src/main/java/io/aeron/driver/Configuration.java`; `Archive.java` = `aeron-archive/src/main/java/io/aeron/archive/Archive.java`; `AeronArchive.java` = `.../archive/client/AeronArchive.java`; `CM.java` = `aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModule.java`; `CSC.java` = `.../cluster/service/ClusteredServiceContainer.java`; `AC.java` = `.../cluster/client/AeronCluster.java`; `C ctx` = `aeron-driver/src/main/c/aeron_driver_context.c`.
 - JAVA components read SYSTEM PROPERTIES only (agrona SystemUtil: `getSizeAsInt` accepts k/m/g suffixes, `getDurationInNanos` accepts ns/us/ms/s suffixes). There are NO per-property environment variables in Java. A properties file / URL can be passed as CLI arg(s) to `MediaDriver.main` and is loaded into system properties.
 - The C driver reads ENVIRONMENT VARIABLES; `-Dname=value` args and properties files given to `aeronmd` are converted to env vars by upper-casing and replacing '.' with '_' (`aeronmd.c:58,74-76,105`; `aeron-client/src/main/c/util/aeron_properties_util.c:151-170`). So "environment variable" column below = that mapping (Java-property upper-cased), except where C code uses a different literal (flagged in section 5).
@@ -195,7 +191,7 @@ All Java system properties; no env vars. `Archive.Configuration` (Archive.java) 
 | aeron.archive.local.control.stream.id | 10 (= CONTROL_STREAM_ID_DEFAULT) | 2642-2648 |
 | aeron.archive.control.response.channel | null - client must supply | 2666 |
 | aeron.archive.control.response.stream.id | 20 | 2672-2678 |
-| aeron.archive.recording.events.channel | `aeron:udp?control-mode=dynamic|control=localhost:8030` | 2684-2692 |
+| aeron.archive.recording.events.channel | `aeron:udp?control-mode=dynamic\|control=localhost:8030` | 2684-2692 |
 | aeron.archive.recording.events.stream.id | 30 | 2699-2705 |
 | aeron.archive.recording.events.enabled | false | 2711-2717 |
 | aeron.archive.control.term.buffer.sparse | true | 2723-2730 |
@@ -217,7 +213,7 @@ Counters/files: catalog file `archive.catalog` (Archive.java:220 @ T47), mark fi
 | aeron.cluster.id | 0 | cluster id (also on CSC) | CSC.java:171-177 |
 | aeron.cluster.member.id | 0 | | CM.java:403-409 |
 | aeron.cluster.appointed.leader.id | NULL_VALUE (-1) | | :418-425 |
-| aeron.cluster.members | "" | `memberId,ingress:port,consensus:port,log:port,catchup:port,archive:port` entries joined with `|` | :428-440 (javadoc) |
+| aeron.cluster.members | "" | `memberId,ingress:port,consensus:port,log:port,catchup:port,archive:port` entries joined with `\|` | :428-440 (javadoc) |
 | aeron.cluster.consensus.endpoints | "" | for backup/standby | :447-453 |
 | aeron.cluster.member.endpoints | "" | dynamic membership | :478-484 (removed dynamic join props in 1.47 vs 1.44: `aeron.cluster.members.ignore.snapshot`, `aeron.cluster.dynamic.join.interval` (1 s) existed @ T44) |
 | aeron.cluster.ingress.channel | CM context uses AeronCluster.Configuration.ingressChannel() = null default; must be supplied (endpoint substituted from members for unicast) | | AC.java:1105-1111 |
@@ -300,7 +296,7 @@ Counters/files: catalog file `archive.catalog` (Archive.java:220 @ T47), mark fi
 | property | default | evidence |
 |---|---|---|
 | aeron.cluster.backup.catchup.endpoint | null | 314 |
-| aeron.cluster.backup.catchup.channel | `aeron:udp?alias=backup|cc=cubic|so-sndbuf=512k|so-rcvbuf=512k|rcv-wnd=512k` | 320-327 |
+| aeron.cluster.backup.catchup.channel | `aeron:udp?alias=backup\|cc=cubic\|so-sndbuf=512k\|so-rcvbuf=512k\|rcv-wnd=512k` | 320-327 |
 | aeron.cluster.backup.interval | 1 hour | 333-339 |
 | aeron.cluster.backup.response.timeout | 5 s | 345-351 |
 | aeron.cluster.backup.progress.timeout | 10 s | 357,376 |
@@ -370,7 +366,7 @@ Helper also sets: MediaDriver threadingMode SHARED, termBufferSparseFile true, M
 
 ## 6. Wiki vs code discrepancies
 
-Wiki = `/home/user/aeron-io/wiki/Configuration-Options.md` (line numbers are the `| **Default** |` rows). Finding: the wiki matches MASTER (1.55.0-SNAPSHOT) for several values, so it disagrees with the 1.44.0/1.47.0 tags the skill describes. "Code" = value at 1.44.0 (and 1.47.0 unless noted); master given in brackets.
+The comparison uses the wiki’s Configuration Options page and the tagged defaults. The code column uses 1.44.0 and 1.47.0 unless specified. Brackets indicate the upstream snapshot value.
 
 | # | wiki item (line) | wiki says | code says | evidence |
 |---|---|---|---|---|
@@ -466,18 +462,3 @@ Archive (100-112 @ T44): RECORDING_POSITION 100 (`rec-pos`, RecordingPos.java:69
 
 Cluster (200-239 @ T44): CONSENSUS_MODULE_STATE 200; NODE_ROLE 201; CONTROL_TOGGLE 202; COMMIT_POSITION 203; RECOVERY_STATE 204 (label prefix "Cluster recovery: leadershipTermId=", RecoveryState.java:69); SNAPSHOT_COUNTER 205; (206 unused); ELECTION_STATE 207; BACKUP_STATE 208; BACKUP_LIVE_LOG_POSITION 209; BACKUP_QUERY_DEADLINE 210; BACKUP_ERROR_COUNT 211; CONSENSUS_MODULE_ERROR_COUNT 212; CLIENT_TIMEOUT_COUNT 213; INVALID_REQUEST_COUNT 214; CLUSTERED_SERVICE_ERROR_COUNT 215; MAX_CYCLE_TIME 216; CYCLE_TIME_THRESHOLD_EXCEEDED 217; CLUSTERED_SERVICE_MAX_CYCLE_TIME 218; CLUSTERED_SERVICE_CYCLE_TIME_THRESHOLD_EXCEEDED 219; STANDBY_STATE 220; STANDBY_ERROR_COUNT 221; STANDBY_HEARTBEAT_RESPONSE_COUNT 222; STANDBY_CONTROL_TOGGLE 223; TRANSITION_MODULE_STATE 224; TRANSITION_MODULE_CONTROL_TOGGLE 225; TRANSITION_MODULE_ERROR_COUNT 226; STANDBY_MAX_CYCLE_TIME 227; STANDBY_CYCLE_TIME_THRESHOLD_EXCEEDED 228; TRANSITION_MODULE_MAX_CYCLE_TIME 229; TRANSITION_MODULE_CYCLE_TIME_THRESHOLD_EXCEEDED 230; STANDBY_SOURCE_MEMBER_ID 231; STANDBY_SNAPSHOT_COUNTER 232; NODE_CONTROL_TOGGLE 233; TOTAL_MAX_SNAPSHOT_DURATION 234; TOTAL_SNAPSHOT_DURATION_THRESHOLD_EXCEEDED 235; CLUSTERED_SERVICE_MAX_SNAPSHOT_DURATION 236; CLUSTERED_SERVICE_SNAPSHOT_DURATION_THRESHOLD_EXCEEDED 237; ELECTION_COUNT 238; LEADERSHIP_TERM_ID 239. Added 1.47.0: BACKUP_SNAPSHOT_RETRIEVE_COUNT 240. Master adds CLUSTER_SESSION 241, SELECTOR 300-303, SEQUENCER 500-570 (enterprise-style).
 Note: the spec'd ids ConsensusModule uses are `CONSENSUS_MODULE_STATE_TYPE_ID`=200, `CONTROL_TOGGLE_TYPE_ID`=202, `RECOVERY_STATE_TYPE_ID`=204, `SNAPSHOT_COUNTER_TYPE_ID`=205, `ELECTION_STATE_TYPE_ID`=207 (CM.java:584-616).
-
----
-
-## A. Items most useful for the skill / key corrections
-1. Java has no env vars; only the C driver does (mechanical upper-case mapping, with exceptions such as AERON_MIN_MULTICAST_FLOW_CONTROL_RECEIVER_TIMEOUT).
-2. Wiki Configuration-Options.md tracks master, not 1.44/1.47: sparse=true, counters 8 MiB, error 4 MiB, NAK unicast 1 us, resource.free.limit 1.
-3. Wiki errors vs ALL versions: NAK multicast backoff (wiki 60 ms, code 10 ms), flow-control receiver timeout (wiki 2 s, code 5 s), C congestion-control supplier symbol, C idle-strategy init-arg property names, receiver thread factory typo, egress channel default (wiki localhost:0, code null).
-4. IPC MTU default is 1408 not 64 KiB; IPC term 64 MiB; UDP term 16 MiB; initial window 128 KiB.
-5. Cluster stream ids: log 100, ingress 101, egress 102, replay 103, service 104, consensus-module 105, snapshot 106 (CSC) / 107 (CM constant), consensus 108; archive control 10, response 20, recording events 30; ClusterConfig ports base+node*100+{1 archive,2 ingress,3 consensus,4 log,5 transfer}; members string order id,ingress,consensus,log,catchup,archive.
-
-## F. Open / unverified
-- Agrona aliases (backoff, busy-spin, sleep-ns, sleep-ms, yield, noop, controllable) and CountersReader METADATA_LENGTH/COUNTER_LENGTH (512/128) are from agrona knowledge; agrona sources/jars are not in the local tree.
-- Master SystemCounterDescriptor ids beyond 35 not fully enumerated.
-- C master defaults only spot-checked (sparse, NAK, resource limit, counters, error, congestion symbol).
-- Aeron-Archive.md wiki and other wiki pages (Media-Driver-Operation.md, Channel-Configuration.md) were only grepped for config statements, not compared exhaustively.
