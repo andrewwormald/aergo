@@ -18,7 +18,7 @@ Aergo is a pure Go client for [Aeron Transport, Aeron Archive, and Aeron Cluster
 
 ## Getting started
 
-Use Go 1.26 or later. CI runs the test suite on Linux amd64 and arm64. Aergo reads a little-endian shared-memory layout.
+Use Go 1.26 or later. CI runs the test suite on Linux amd64 and arm64 (also `-race` and a pure-Go `-tags aergo_noasm` build). macOS on arm64 works but is not in CI. Aergo reads a little-endian shared-memory layout.
 
 Add Aergo to your Go module.
 

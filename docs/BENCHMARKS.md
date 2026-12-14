@@ -8,7 +8,7 @@ heap-allocated buffers — no `aeronmd` driver is required.
 
 ```sh
 make bench-quick        # ~60s smoke run
-make bench              # full baseline (10 counts × 2s) → bench/baseline.txt
+make bench              # full baseline (10 counts × 2s) → bench/baseline.txt (overwrites it: only for a deliberate re-baseline)
 ```
 
 To target one benchmark:
@@ -47,18 +47,18 @@ go install golang.org/x/perf/cmd/benchstat@latest
 Then compare a working copy against the committed baseline:
 
 ```sh
-make bench > bench/new.txt          # or redirect manually; this also overwrites baseline.txt
+make bench-new                     # writes bench/new.txt, leaves the baseline alone
 benchstat bench/baseline.txt bench/new.txt
 ```
 
 Convention: any PR that touches code on the hotpath should include a
 `benchstat` diff in the description.
 
-## Known cost: per-fragment allocation in Poll
+## Allocations
 
-`BenchmarkSubscriptionPoll` and `BenchmarkEndToEndSendReceive` will both
-report non-zero `allocs/op`. That comes from
-`subscription.go`'s fragment handler doing
-`payload := make([]byte, length)` per fragment. It is real and intentional to
-surface — the baseline exists so this allocation (and any others) can be
-measured before and after future optimisations.
+The hot path allocates nothing: `SubscriptionPoll`, `PublicationOffer`,
+`EndToEndSendReceive` and the atomic and ring benchmarks report `0 allocs/op`
+in `bench/baseline.txt`. The few that allocate do so on purpose:
+`ReadTerm` and `PublicationOffer_BuildThenSend` build a message per op, and
+`PoolAcrossGC/sync.Pool` measures the pool itself. Any other benchmark that
+starts to allocate is a regression.

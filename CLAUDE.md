@@ -5,21 +5,17 @@ Pure Go Aeron cluster client using shared memory (no C library, no CGO).
 ## Build
 
 ```bash
-# Build Aeron C media driver (requires cmake)
-./scripts/build-aeron.sh
-
-# Build Go
 go build ./...
 ```
 
 ## Run
 
 ```bash
-# Start media driver
-./build/aeron/bin/aeronmd
+# Start an upstream media driver (C aeronmd or Java), same directory as below
+AERON_DIR=/tmp/aergo-media-driver aeronmd
 
 # Cluster connect
-go run ./cmd/aergo -dir /tmp/aeron-<user> -endpoint localhost:10000
+go run ./cmd/aergo -dir /tmp/aergo-media-driver -endpoint localhost:10000
 ```
 
 ## Test
@@ -27,6 +23,11 @@ go run ./cmd/aergo -dir /tmp/aeron-<user> -endpoint localhost:10000
 ```bash
 go test ./...
 ```
+
+CI (`.github/workflows/test.yml`) runs gofmt, `go vet` for both amd64 and arm64,
+the suite natively on linux-amd64 and linux-arm64, then `-race` and
+`-tags aergo_noasm`. Run those locally before a PR. Live tests against a real
+Java or C driver and archive skip unless configured: see `testdata/live/*.sh`.
 
 ## Architecture
 
