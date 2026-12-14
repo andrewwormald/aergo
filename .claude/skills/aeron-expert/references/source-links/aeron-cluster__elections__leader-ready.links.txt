@@ -1,0 +1,5 @@
+update the leader position  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L3066
+quorumPosition  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterMember.java#L874
+election is complete  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1826
+here  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L2840
+connects the Ingress  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L3540

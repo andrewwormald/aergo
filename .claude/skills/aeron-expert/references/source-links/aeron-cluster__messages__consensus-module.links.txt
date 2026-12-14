@@ -1,0 +1,11 @@
+ConsensusModuleAdapter  ->  https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAdapter.java
+Cluster.scheduleTimer()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/Cluster.java#L246
+ConsensusModuleAgent.onScheduleTimer()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1395
+ConsensusModuleAgent.onTimerEvent()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L843
+Cluster.cancelTimer()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/Cluster.java#L277
+ConsensusModuleAgent.onCancelTimer()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1407
+ConsensusModuleAgent.onServiceAck()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1412
+Cluster.closeClientSession()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/Cluster.java#L192
+ClientSession.close()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClientSession.java#L67
+ConsensusModuleAgent.onServiceCloseSession()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1367
+ConsensusModuleAgent.onClusterMembersQuery()  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1205

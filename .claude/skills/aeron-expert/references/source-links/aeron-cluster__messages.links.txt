@@ -1,0 +1,2 @@
+aeron-cluster-codecs.xml  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/resources/cluster/aeron-cluster-codecs.xml
+PR  ->  https://github.com/aeron-io/aeron/pull/1519

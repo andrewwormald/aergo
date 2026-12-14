@@ -1,0 +1,2 @@
+isUnanimousLeader  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterMember.java#L1012
+isQuorumLeader  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterMember.java#L1043

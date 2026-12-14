@@ -1,0 +1,1 @@
+Channel Configuration  ->  https://github.com/aeron-io/aeron/wiki/Channel-Configuration

@@ -1,0 +1,5 @@
+challenge-response  ->  https://en.wikipedia.org/wiki/Challenge%E2%80%93response_authentication
+DefaultAuthenticator  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-client/src/main/java/io/aeron/security/DefaultAuthenticatorSupplier.java#L51
+SampleAuthenticator  ->  https://github.com/aeron-io/aeron/blob/master/aeron-samples/src/main/java/io/aeron/samples/archive/SampleAuthenticator.java
+Authenticator  ->  https://github.com/aeron-io/aeron/blob/master/aeron-client/src/main/java/io/aeron/security/Authenticator.java
+ClusterSessionProxy  ->  https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/ClusterSessionProxy.java

@@ -1,0 +1,7 @@
+Client Concurrency Model  ->  https://github.com/aeron-io/aeron/wiki/Client-Concurrency-Model
+ExclusivePublication  ->  https://github.com/aeron-io/aeron/blob/master/aeron-client/src/main/java/io/aeron/ExclusivePublication.java
+ConcurrentPublication  ->  https://github.com/aeron-io/aeron/blob/master/aeron-client/src/main/java/io/aeron/ConcurrentPublication.java
+IpcPublication  ->  https://github.com/aeron-io/aeron/blob/master/aeron-driver/src/main/java/io/aeron/driver/IpcPublication.java
+NetworkPublication  ->  https://github.com/aeron-io/aeron/blob/master/aeron-driver/src/main/java/io/aeron/driver/NetworkPublication.java
+CAS  ->  https://en.wikipedia.org/wiki/Compare-and-swap
+Single Writer Principle  ->  https://mechanical-sympathy.blogspot.com/2011/09/single-writer-principle.html

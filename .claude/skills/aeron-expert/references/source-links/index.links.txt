@@ -1,0 +1,4 @@
+Aeron  ->  https://github.com/aeron-io/aeron
+Aeron.io  ->  https://aeron.io/docs/
+Aeron GitHub Wiki  ->  https://github.com/aeron-io/aeron/wiki
+Fred Brooks, The Mythical Man-Month  ->  https://en.wikiquote.org/wiki/Fred_Brooks

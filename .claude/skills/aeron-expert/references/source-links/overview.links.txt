@@ -1,0 +1,6 @@
+Martin Thompson  ->  https://github.com/aeron-io/aeron#:~:text=A%20design%20goal%20for%20Aeron
+Design Principles  ->  https://github.com/aeron-io/aeron/wiki/Design-Principles
+mechanical sympathy  ->  https://mechanical-sympathy.blogspot.com/
+Raft Consensus Algorithm  ->  https://raft.github.io/
+Aeron Cluster Tutorial  ->  https://github.com/aeron-io/aeron/wiki/Cluster-Tutorial#1-introduction
+the global technology standard for high-throughput, low-latency, fault-tolerant trading systems  ->  https://aeron.io

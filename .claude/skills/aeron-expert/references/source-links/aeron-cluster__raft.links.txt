@@ -1,0 +1,4 @@
+Raft Consensus Algorithm  ->  https://raft.github.io/
+Diego and John's paper  ->  https://raft.github.io/raft.pdf
+Raft paper  ->  https://raft.github.io/raft.pdf
+was removed  ->  https://github.com/aeron-io/aeron/pull/1519

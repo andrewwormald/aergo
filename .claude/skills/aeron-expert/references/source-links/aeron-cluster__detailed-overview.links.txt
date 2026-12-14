@@ -1,0 +1,14 @@
+needs configuring  ->  https://github.com/aeron-io/aeron/wiki/Cluster-Tutorial#424-consensus-module
+BasicAuctionClusteredServiceNode  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-samples/src/main/java/io/aeron/samples/cluster/tutorial/BasicAuctionClusteredServiceNode.java#L104
+PR  ->  https://github.com/aeron-io/aeron/pull/1519
+Session  ->  https://github.com/aeron-io/aeron/blob/master/aeron-archive/src/main/java/io/aeron/archive/Session.java
+RecordingSession  ->  https://github.com/aeron-io/aeron/blob/master/aeron-archive/src/main/java/io/aeron/archive/RecordingSession.java
+ReplaySession  ->  https://github.com/aeron-io/aeron/blob/master/aeron-archive/src/main/java/io/aeron/archive/ReplaySession.java
+ControlSession  ->  https://github.com/aeron-io/aeron/blob/master/aeron-archive/src/main/java/io/aeron/archive/ControlSession.java
+ReplicationSession  ->  https://github.com/aeron-io/aeron/blob/master/aeron-archive/src/main/java/io/aeron/archive/ReplicationSession.java
+ListRecordingsSession  ->  https://github.com/aeron-io/aeron/blob/master/aeron-archive/src/main/java/io/aeron/archive/ListRecordingsSession.java
+DeleteSegmentsSession  ->  https://github.com/aeron-io/aeron/blob/master/aeron-archive/src/main/java/io/aeron/archive/DeleteSegmentsSession.java
+processing the Log message  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredService.java#L80
+Cluster  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/Cluster.java#L199
+schedule a timer  ->  https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/Cluster.java#L246
+challenge-response  ->  https://en.wikipedia.org/wiki/Challenge%E2%80%93response_authentication
