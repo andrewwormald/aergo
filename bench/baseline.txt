@@ -1,39 +1,157 @@
-go test -bench=. -benchmem -benchtime=1s -count=1 -run=^$ ./pkg/aeron/... ./pkg/cluster/...
-goos: darwin
+go test -bench=. -benchmem -benchtime=200ms -count=3 -run=^$ ./...
 goarch: arm64
-pkg: github.com/andrewwormald/aergo/pkg/aeron
+pkg: github.com/andrewwormald/aergo
 cpu: Apple M4 Pro
-BenchmarkAtomicBufferPutInt32-14              	1000000000	         0.2426 ns/op	       0 B/op	       0 allocs/op
-BenchmarkAtomicBufferPutInt64-14              	1000000000	         0.2374 ns/op	       0 B/op	       0 allocs/op
-BenchmarkAtomicBufferPutBytes-14              	1000000000	         0.6037 ns/op	       0 B/op	       0 allocs/op
-BenchmarkAtomicBufferPutInt32Ordered-14       	1000000000	         0.2399 ns/op	       0 B/op	       0 allocs/op
-BenchmarkAtomicBufferPutInt64Ordered-14       	1000000000	         0.2391 ns/op	       0 B/op	       0 allocs/op
-BenchmarkAtomicBufferGetAndAddInt64-14        	681949437	         1.687 ns/op	       0 B/op	       0 allocs/op
-BenchmarkAtomicBufferCompareAndSetInt64-14    	1000000000	         0.8086 ns/op	       0 B/op	       0 allocs/op
-BenchmarkAtomicBufferGetInt32Volatile-14      	1000000000	         0.2781 ns/op	       0 B/op	       0 allocs/op
-BenchmarkBroadcastReceiveNext-14              	520953922	         2.286 ns/op	       0 B/op	       0 allocs/op
-BenchmarkCopyBroadcastReceive-14              	 3449275	       348.1 ns/op	       0 B/op	       0 allocs/op
-BenchmarkEndToEndSendReceive/payload=32-14    	14977648	        80.13 ns/op	 798.67 MB/s	     144 B/op	       3 allocs/op
-BenchmarkEndToEndSendReceive/payload=256-14   	10302517	       115.2 ns/op	2500.69 MB/s	     368 B/op	       3 allocs/op
-BenchmarkEndToEndSendReceive/payload=1024-14  	 5919962	       196.9 ns/op	5364.23 MB/s	    1232 B/op	       3 allocs/op
-BenchmarkTermAppenderAppend-14                	229471790	         5.206 ns/op	       0 B/op	       0 allocs/op
-BenchmarkReadTerm-14                          	  439934	      2673 ns/op	    8192 B/op	     256 allocs/op
-BenchmarkPublicationOffer/payload=32-14       	100000000	        10.95 ns/op	       0 B/op	       0 allocs/op
-BenchmarkPublicationOffer/payload=256-14      	88623280	        13.29 ns/op	       0 B/op	       0 allocs/op
-BenchmarkPublicationOffer/payload=1024-14     	41377042	        29.57 ns/op	       0 B/op	       0 allocs/op
-BenchmarkRingBufferWrite/payload=32-14        	259803068	         4.663 ns/op	       0 B/op	       0 allocs/op
-BenchmarkRingBufferWrite/payload=256-14       	135631897	         8.840 ns/op	       0 B/op	       0 allocs/op
-BenchmarkRingBufferWrite/payload=1024-14      	48352770	        24.43 ns/op	       0 B/op	       0 allocs/op
-BenchmarkSubscriptionPoll-14                  	  264864	      4475 ns/op	   14336 B/op	     384 allocs/op
+BenchmarkAtomicBufferPutInt32-14              	958458492	         0.2527 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt32-14              	955295170	         0.2519 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt32-14              	956584990	         0.2512 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt64-14              	942554854	         0.2513 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt64-14              	931429950	         0.2602 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt64-14              	937234572	         0.2569 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutBytes-14              	384834579	         0.7701 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutBytes-14              	384371301	         1.058 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutBytes-14              	376333578	         0.6503 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt32Ordered-14       	912219441	         0.2624 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt32Ordered-14       	912904741	         0.2640 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt32Ordered-14       	896978304	         0.2756 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt64Ordered-14       	918674914	         0.3052 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt64Ordered-14       	794219852	         0.2747 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferPutInt64Ordered-14       	897666067	         0.2684 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferGetAndAddInt64-14        	100000000	         2.034 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferGetAndAddInt64-14        	128789133	         1.869 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferGetAndAddInt64-14        	128164420	         1.805 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferCompareAndSetInt64-14    	217514524	         1.274 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferCompareAndSetInt64-14    	286455861	         0.8595 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferCompareAndSetInt64-14    	293806647	         0.8163 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferGetInt32Volatile-14      	831415966	         0.2890 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferGetInt32Volatile-14      	830247522	         0.2893 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAtomicBufferGetInt32Volatile-14      	832010436	         0.2888 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBroadcastReceiveNext-14              	92488542	         2.612 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBroadcastReceiveNext-14              	89929741	         2.696 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBroadcastReceiveNext-14              	76919994	         2.700 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCopyBroadcastReceive-14              	  590641	       403.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCopyBroadcastReceive-14              	  592701	       401.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCopyBroadcastReceive-14              	  587155	       402.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSessionMessageHeaderEncode-14        	89470146	         2.688 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSessionMessageHeaderEncode-14        	89536936	         2.686 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSessionMessageHeaderEncode-14        	89532762	         2.686 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSessionMessageHeaderDecode-14        	955624843	         0.2510 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSessionMessageHeaderDecode-14        	956950504	         0.2516 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSessionMessageHeaderDecode-14        	954937227	         0.2513 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMessageHeaderEncode-14               	942490116	         0.2511 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMessageHeaderEncode-14               	956772499	         0.2511 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMessageHeaderEncode-14               	956354680	         0.2518 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMessageHeaderDecode-14               	954503661	         0.2456 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMessageHeaderDecode-14               	973961740	         0.2461 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMessageHeaderDecode-14               	986448296	         0.2441 ns/op	       0 B/op	       0 allocs/op
+BenchmarkConductorDoWork-14                   	41088565	         5.804 ns/op	       0 B/op	       0 allocs/op
+BenchmarkConductorDoWork-14                   	40471887	         5.971 ns/op	       0 B/op	       0 allocs/op
+BenchmarkConductorDoWork-14                   	35568291	         6.156 ns/op	       0 B/op	       0 allocs/op
+BenchmarkConductorDoWorkSlowCaller-14         	 6431593	        37.55 ns/op	       0 B/op	       0 allocs/op
+BenchmarkConductorDoWorkSlowCaller-14         	 6626310	        36.38 ns/op	       0 B/op	       0 allocs/op
+BenchmarkConductorDoWorkSlowCaller-14         	 6752035	        37.38 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOfferExclusive/shared-14  	28605195	         8.177 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOfferExclusive/shared-14  	29101628	         8.122 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOfferExclusive/shared-14  	28154972	         7.633 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOfferExclusive/exclusive-14         	32178254	         7.210 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOfferExclusive/exclusive-14         	32758172	         7.249 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOfferExclusive/exclusive-14         	33461126	         8.252 ns/op	       0 B/op	       0 allocs/op
+BenchmarkEndToEndSendReceive/payload=32-14              	 9303195	        23.73 ns/op	2696.66 MB/s	       0 B/op	       0 allocs/op
+BenchmarkEndToEndSendReceive/payload=32-14              	 9871488	        25.41 ns/op	2518.55 MB/s	       0 B/op	       0 allocs/op
+BenchmarkEndToEndSendReceive/payload=32-14              	 9114826	        26.90 ns/op	2379.11 MB/s	       0 B/op	       0 allocs/op
+BenchmarkEndToEndSendReceive/payload=256-14             	 6877363	        35.20 ns/op	8182.09 MB/s	       0 B/op	       0 allocs/op
+BenchmarkEndToEndSendReceive/payload=256-14             	 6857571	        34.34 ns/op	8386.53 MB/s	       0 B/op	       0 allocs/op
+BenchmarkEndToEndSendReceive/payload=256-14             	 6264859	        38.81 ns/op	7421.64 MB/s	       0 B/op	       0 allocs/op
+BenchmarkEndToEndSendReceive/payload=1024-14            	 4315297	        62.83 ns/op	16805.94 MB/s	       0 B/op	       0 allocs/op
+BenchmarkEndToEndSendReceive/payload=1024-14            	 4359663	        56.54 ns/op	18678.24 MB/s	       0 B/op	       0 allocs/op
+BenchmarkEndToEndSendReceive/payload=1024-14            	 4327822	        59.09 ns/op	17870.42 MB/s	       0 B/op	       0 allocs/op
+BenchmarkBackoffIdleStrategy_Spinning-14                	618977461	         0.3822 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBackoffIdleStrategy_Spinning-14                	587244562	         0.3930 ns/op	       0 B/op	       0 allocs/op
+BenchmarkBackoffIdleStrategy_Spinning-14                	628813408	         0.3700 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTermAppenderAppend-14                          	51937809	         4.645 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTermAppenderAppend-14                          	49327542	         5.146 ns/op	       0 B/op	       0 allocs/op
+BenchmarkTermAppenderAppend-14                          	52584033	         5.436 ns/op	       0 B/op	       0 allocs/op
+BenchmarkReadTerm-14                                    	  310497	       766.5 ns/op	      32 B/op	       1 allocs/op
+BenchmarkReadTerm-14                                    	  330006	       806.2 ns/op	      32 B/op	       1 allocs/op
+BenchmarkReadTerm-14                                    	  292080	       905.5 ns/op	      32 B/op	       1 allocs/op
+BenchmarkPoolGetPut/sync.Pool-14                        	31397001	         7.632 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/sync.Pool-14                        	27211911	         8.226 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/sync.Pool-14                        	27258270	         9.219 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/channel-14                          	11911654	        18.68 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/channel-14                          	12028516	        18.03 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/channel-14                          	13305674	        21.17 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/aergo.Pool-14                       	29390154	         7.812 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/aergo.Pool-14                       	32607955	         7.376 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/aergo.Pool-14                       	30760029	         8.073 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolAcrossGC/sync.Pool-14                      	     805	    474268 ns/op	    2615 B/op	       4 allocs/op
+BenchmarkPoolAcrossGC/sync.Pool-14                      	     782	    408880 ns/op	    2603 B/op	       4 allocs/op
+BenchmarkPoolAcrossGC/sync.Pool-14                      	     710	    348133 ns/op	    2599 B/op	       4 allocs/op
+BenchmarkPoolAcrossGC/aergo.Pool-14                     	     682	    352722 ns/op	      58 B/op	       0 allocs/op
+BenchmarkPoolAcrossGC/aergo.Pool-14                     	     644	    348243 ns/op	      61 B/op	       0 allocs/op
+BenchmarkPoolAcrossGC/aergo.Pool-14                     	     709	    473960 ns/op	      74 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=32-14                 	24022482	         9.212 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=32-14                 	25523917	         9.177 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=32-14                 	26682391	         9.362 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=256-14                	18086416	        13.94 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=256-14                	17701620	        13.38 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=256-14                	18270889	        13.73 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=1024-14               	 7494210	        29.44 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=1024-14               	 7932495	        30.34 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=1024-14               	 7569246	        30.61 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer_BuildThenSend/payload=32-14   	12651472	        18.65 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer_BuildThenSend/payload=32-14   	12837668	        18.78 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer_BuildThenSend/payload=32-14   	12796958	        18.75 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer_BuildThenSend/payload=256-14  	 1875103	       124.7 ns/op	     256 B/op	       1 allocs/op
+BenchmarkPublicationOffer_BuildThenSend/payload=256-14  	 1858784	       125.3 ns/op	     256 B/op	       1 allocs/op
+BenchmarkPublicationOffer_BuildThenSend/payload=256-14  	 1849861	       125.5 ns/op	     256 B/op	       1 allocs/op
+BenchmarkPublicationOffer_BuildThenSend/payload=1024-14 	  585739	       418.8 ns/op	    1024 B/op	       1 allocs/op
+BenchmarkPublicationOffer_BuildThenSend/payload=1024-14 	  590858	       417.3 ns/op	    1024 B/op	       1 allocs/op
+BenchmarkPublicationOffer_BuildThenSend/payload=1024-14 	  578691	       428.3 ns/op	    1024 B/op	       1 allocs/op
+BenchmarkPublicationTryClaim/payload=32-14              	13510346	        16.25 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationTryClaim/payload=32-14              	15401730	        15.77 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationTryClaim/payload=32-14              	15643218	        15.94 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationTryClaim/payload=256-14             	 2778968	        86.64 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationTryClaim/payload=256-14             	 2802008	        87.42 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationTryClaim/payload=256-14             	 2757582	        87.08 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationTryClaim/payload=1024-14            	  841516	       303.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationTryClaim/payload=1024-14            	  759502	       315.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationTryClaim/payload=1024-14            	  812536	       323.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRingBufferWrite/payload=32-14                  	43238716	         5.515 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRingBufferWrite/payload=32-14                  	43082169	         5.497 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRingBufferWrite/payload=32-14                  	46279182	         5.512 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRingBufferWrite/payload=256-14                 	23970764	         9.943 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRingBufferWrite/payload=256-14                 	24126883	         9.914 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRingBufferWrite/payload=256-14                 	24079659	         9.791 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRingBufferWrite/payload=1024-14                	 9417470	        25.50 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRingBufferWrite/payload=1024-14                	 9422736	        25.56 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRingBufferWrite/payload=1024-14                	 9559929	        25.53 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSubscriptionPoll-14                            	  438525	       628.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSubscriptionPoll-14                            	  462342	       588.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSubscriptionPoll-14                            	  392233	       588.4 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/andrewwormald/aergo/pkg/aeron	106.501s
-goos: darwin
-goarch: arm64
-pkg: github.com/andrewwormald/aergo/pkg/cluster
-cpu: Apple M4 Pro
-BenchmarkSessionMessageHeaderEncode-14    	438715284	         2.685 ns/op	       0 B/op	       0 allocs/op
-BenchmarkSessionMessageHeaderDecode-14    	1000000000	         0.2306 ns/op	       0 B/op	       0 allocs/op
-BenchmarkMessageHeaderEncode-14           	1000000000	         0.2345 ns/op	       0 B/op	       0 allocs/op
-BenchmarkMessageHeaderDecode-14           	1000000000	         0.2291 ns/op	       0 B/op	       0 allocs/op
-PASS
-ok  	github.com/andrewwormald/aergo/pkg/cluster	2.471s
+ok  	github.com/andrewwormald/aergo	133.382s
+?   	github.com/andrewwormald/aergo/bench/compare/gosmoke	[no test files]
+?   	github.com/andrewwormald/aergo/cmd/aergo	[no test files]
+34416	        17.60 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/channel-14                          	20486216	        17.83 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/aergo.Pool-14                       	49294809	         7.280 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/aergo.Pool-14                       	50186750	         7.264 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/aergo.Pool-14                       	49737495	         7.518 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/aergo.Pool-14                       	46329314	         7.722 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolGetPut/aergo.Pool-14                       	44040516	         8.090 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPoolAcrossGC/sync.Pool-14                      	    1087	    333142 ns/op	    2600 B/op	       4 allocs/op
+BenchmarkPoolAcrossGC/sync.Pool-14                      	    1042	    331729 ns/op	    2596 B/op	       4 allocs/op
+BenchmarkPoolAcrossGC/sync.Pool-14                      	    1140	    312710 ns/op	    2595 B/op	       4 allocs/op
+BenchmarkPoolAcrossGC/sync.Pool-14                      	    1172	    304447 ns/op	    2595 B/op	       4 allocs/op
+BenchmarkPoolAcrossGC/sync.Pool-14                      	    1189	    339248 ns/op	    2597 B/op	       4 allocs/op
+BenchmarkPoolAcrossGC/aergo.Pool-14                     	    1009	    312458 ns/op	      38 B/op	       0 allocs/op
+BenchmarkPoolAcrossGC/aergo.Pool-14                     	    1176	    310435 ns/op	      37 B/op	       0 allocs/op
+BenchmarkPoolAcrossGC/aergo.Pool-14                     	    1146	    313191 ns/op	      33 B/op	       0 allocs/op
+BenchmarkPoolAcrossGC/aergo.Pool-14                     	    1168	    306470 ns/op	      32 B/op	       0 allocs/op
+BenchmarkPoolAcrossGC/aergo.Pool-14                     	    1128	    312188 ns/op	      34 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=32-14                 	40517529	         8.948 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=32-14                 	39607624	         8.925 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=32-14                 	40361752	         8.661 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=32-14                 	40257481	         8.621 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=32-14                 	38838319	         9.024 ns/op	       0 B/op	       0 allocs/op
+BenchmarkPublicationOffer/payload=256-14                	
