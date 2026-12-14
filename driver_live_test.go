@@ -135,3 +135,61 @@ func TestLiveDriverCncHeader(t *testing.T) {
 		t.Error("no driver heartbeat")
 	}
 }
+
+// pubSubRoundTrip sends one message over a publication and polls it back.
+func pubSubRoundTrip(t *testing.T, a *Aeron, channel string, stream int32) (*Publication, *Subscription) {
+	t.Helper()
+	sub, err := a.AddSubscription(channel, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := a.AddPublication(channel, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !pub.IsConnected() && time.Now().Before(deadline) {
+		pump(a, time.Millisecond)
+	}
+	if _, err := pub.Offer([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	for got == "" && time.Now().Before(deadline) {
+		pump(a, time.Millisecond)
+		sub.Poll(func(b []byte, _ *Header) { got = string(b) }, 1)
+	}
+	if got != "hello" {
+		t.Fatalf("got %q, want hello", got)
+	}
+	return pub, sub
+}
+
+// The driver may round the log file up to a page size larger than 4 KiB (the
+// script sets 2 MiB). The term length must come from the log's metadata.
+func TestLiveDriverSmallTermsInLargePages(t *testing.T) {
+	a, errs := liveDriver(t)
+	pub, sub := pubSubRoundTrip(t, a, "aeron:ipc?term-length=65536", 7101)
+	defer pub.Close()
+	defer sub.Close()
+	if got := pub.logBuffers.TermLength(); got != 65536 {
+		t.Errorf("term length %d, want 65536", got)
+	}
+	if e := errs(); len(e) != 0 {
+		t.Errorf("driver errors: %v", e)
+	}
+}
+
+// The largest term, 1 GiB: the log is over 3 GiB (a sparse file here).
+func TestLiveDriverOneGiBTerms(t *testing.T) {
+	a, errs := liveDriver(t)
+	pub, sub := pubSubRoundTrip(t, a, "aeron:ipc?term-length=1g", 7102)
+	defer pub.Close()
+	defer sub.Close()
+	if got := pub.logBuffers.TermLength(); got != 1<<30 {
+		t.Errorf("term length %d, want %d", got, 1<<30)
+	}
+	if e := errs(); len(e) != 0 {
+		t.Errorf("driver errors: %v", e)
+	}
+}

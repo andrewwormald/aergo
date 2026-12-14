@@ -21,7 +21,7 @@ import (
 // media driver) with termLen-sized partitions, in the same bootstrap state
 // MapLogBuffers leaves a freshly created stream in.
 func NewLoopbackLogBuffers(termLen int32) *LogBuffers {
-	total := int(3*termLen) + LogMetaDataLength
+	total := partitionOffset(PartitionCount, termLen) + LogMetaDataLength
 	data := make([]byte, total)
 
 	// data left nil (not the heap slice) so Close() -- which calls
@@ -30,11 +30,9 @@ func NewLoopbackLogBuffers(termLen int32) *LogBuffers {
 	// backing array alive for the AtomicBuffers wrapping it.
 	lb := &LogBuffers{heapData: data, termLen: termLen}
 	for i := 0; i < PartitionCount; i++ {
-		offset := int32(i) * termLen
-		lb.terms[i] = WrapPtr(unsafe.Pointer(&data[offset]), termLen)
+		lb.terms[i] = WrapPtr(unsafe.Pointer(&data[partitionOffset(i, termLen)]), termLen)
 	}
-	metaOff := int32(PartitionCount) * termLen
-	lb.meta = WrapPtr(unsafe.Pointer(&data[metaOff]), LogMetaDataLength)
+	lb.meta = WrapPtr(unsafe.Pointer(&data[partitionOffset(PartitionCount, termLen)]), LogMetaDataLength)
 
 	lb.meta.PutInt32(MetaTermLenOff, termLen)
 	lb.meta.PutInt32(MetaMtuLenOff, DefaultMtuLength)
