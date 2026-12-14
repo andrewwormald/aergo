@@ -109,7 +109,7 @@ func (a *Archive) ListRecordingsForUri(ctx context.Context, fromRecordingId int6
 		return nil, ErrArchiveClosed
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, a.cfg.MessageTimeout)
+	offerCtx, cancel := context.WithTimeout(ctx, a.cfg.MessageTimeout)
 	defer cancel()
 
 	correlationId := a.ac.NextCorrelationId()
@@ -123,7 +123,7 @@ func (a *Archive) ListRecordingsForUri(ctx context.Context, fromRecordingId int6
 	}
 	buf := make([]byte, req.EncodedLength())
 	req.Encode(buf, 0)
-	if err := a.offer(ctx, buf); err != nil {
+	if err := a.offer(offerCtx, buf); err != nil {
 		return nil, err
 	}
 	return a.awaitDescriptors(ctx, correlationId, int(recordCount))
@@ -132,16 +132,23 @@ func (a *Archive) ListRecordingsForUri(ctx context.Context, fromRecordingId int6
 // awaitDescriptors collects RecordingDescriptor messages for correlationId. The
 // archive ends the list either by sending want descriptors or, when fewer
 // match, with a ControlResponse (RECORDING_UNKNOWN) that closes it.
+//
+// MessageTimeout is how long the archive may go without sending the next
+// descriptor, not the time for the whole list: a long list is as long as it is.
+// Java's pollForDescriptors restarts the deadline on each one. ctx is the
+// caller's.
 func (a *Archive) awaitDescriptors(ctx context.Context, correlationId int64, want int) ([]ArchiveRecordingDescriptor, error) {
 	a.pending = archivePending{collectDescriptors: true}
 	handler := func(buf []byte, _ *Header) { a.onFragment(buf, correlationId, false) }
 
+	deadline := time.Now().Add(a.cfg.MessageTimeout)
+	seen := 0
 	for {
 		a.ac.DoWork()
 		if a.sub.Poll(handler, archiveResponseFragmentLimit) == 0 {
 			select {
 			case <-ctx.Done():
-				return nil, ErrArchiveTimeout
+				return nil, ctxError(ctx)
 			case <-time.After(50 * time.Microsecond):
 			}
 		}
@@ -155,7 +162,14 @@ func (a *Archive) awaitDescriptors(ctx context.Context, correlationId int64, wan
 		if len(a.pending.descriptors) >= want {
 			return a.pending.descriptors, nil
 		}
+		if n := len(a.pending.descriptors); n != seen {
+			seen = n
+			deadline = time.Now().Add(a.cfg.MessageTimeout)
+		}
 		if ctx.Err() != nil {
+			return nil, ctxError(ctx)
+		}
+		if time.Now().After(deadline) {
 			return nil, ErrArchiveTimeout
 		}
 	}
