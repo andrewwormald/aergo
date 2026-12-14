@@ -470,7 +470,7 @@ func (c *AeronCluster) onConnectReplyMessage(buffer []byte) {
 	var hdr MessageHeader
 	hdr.Decode(buffer, 0)
 
-	if hdr.TemplateId == TemplateIdSessionEvent && c.egressFits(buffer, &hdr, sessionEventBlockLength, 1) {
+	if hdr.TemplateId == TemplateIdSessionEvent && c.egressFits(buffer, &hdr, sessionEventMinBlockLength, 1) {
 		var evt SessionEvent
 		evt.DecodeWithBlockLength(buffer, HeaderSize, int(hdr.BlockLength))
 		if evt.CorrelationId == c.correlationId {
@@ -524,7 +524,7 @@ func (c *AeronCluster) onConnectedMessage(buffer []byte) {
 		c.cfg.Listener.OnMessage(c, smh.Timestamp, buffer, payloadOffset, payloadLen)
 
 	case TemplateIdSessionEvent:
-		if !c.egressFits(buffer, &hdr, sessionEventBlockLength, 1) {
+		if !c.egressFits(buffer, &hdr, sessionEventMinBlockLength, 1) {
 			break
 		}
 		var evt SessionEvent
@@ -565,7 +565,7 @@ func (c *AeronCluster) onClosingMessage(buffer []byte) {
 	}
 	var hdr MessageHeader
 	hdr.Decode(buffer, 0)
-	if hdr.TemplateId == TemplateIdSessionEvent && c.egressFits(buffer, &hdr, sessionEventBlockLength, 1) {
+	if hdr.TemplateId == TemplateIdSessionEvent && c.egressFits(buffer, &hdr, sessionEventMinBlockLength, 1) {
 		var evt SessionEvent
 		evt.DecodeWithBlockLength(buffer, HeaderSize, int(hdr.BlockLength))
 		if evt.Code == EventCodeClosed {
