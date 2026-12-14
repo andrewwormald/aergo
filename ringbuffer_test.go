@@ -34,17 +34,19 @@ func TestRingBufferWriteMultiple(t *testing.T) {
 }
 
 func TestRingBufferWriteFull(t *testing.T) {
-	rb := newTestRingBuffer(64) // tiny buffer
+	rb := newTestRingBuffer(1024)
+	msg := make([]byte, rb.MaxMsgLength()) // 128 + 8 header = 136 per record
 
-	// Fill with a large message
-	msg := make([]byte, 48) // 48 + 8 header = 56, aligned to 56. Capacity = 64.
-	if !rb.Write(1, msg) {
-		t.Fatal("first write should succeed")
+	// With no consumer draining, the buffer fills (1024 / 136 = 7 records).
+	n := 0
+	for rb.Write(1, msg) {
+		n++
+		if n > 8 {
+			t.Fatal("buffer never filled")
+		}
 	}
-
-	// Second write should fail (no space, no consumer draining)
-	if rb.Write(2, msg) {
-		t.Fatal("second write should fail (buffer full)")
+	if n != 7 {
+		t.Fatalf("wrote %d messages before the buffer was full, want 7", n)
 	}
 }
 

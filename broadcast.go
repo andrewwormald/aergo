@@ -1,5 +1,11 @@
 package aergo
 
+import (
+	"fmt"
+	"runtime"
+	"sync/atomic"
+)
+
 // Broadcast buffer trailer layout (single-producer to multiple-consumers).
 // Matches agrona BroadcastBufferDescriptor: counters are packed at 8-byte
 // intervals, trailer is CACHE_LINE_LENGTH * 2 bytes.
@@ -19,10 +25,20 @@ type BroadcastReceiver struct {
 	nextRecord   int64
 	recordOffset int32
 	lappedCount  int64
+
+	// fenceWord is only written, to order loads (see loadFence).
+	fenceWord atomic.Int32
 }
 
 // NewBroadcastReceiver wraps a buffer as a broadcast receiver.
+//
+// It panics if the buffer is not a trailer plus a power-of-two capacity, as
+// Java's BroadcastReceiver throws: every index would be wrong. Use
+// CheckBroadcastBufferLength first for a buffer that comes from a file.
 func NewBroadcastReceiver(buf *AtomicBuffer) *BroadcastReceiver {
+	if err := CheckBroadcastBufferLength(buf.Capacity()); err != nil {
+		panic(err)
+	}
 	capacity := buf.Capacity() - bcTrailerLength
 	r := &BroadcastReceiver{
 		buffer:   buf,
@@ -32,6 +48,30 @@ func NewBroadcastReceiver(buf *AtomicBuffer) *BroadcastReceiver {
 	r.cursor = buf.GetInt64Volatile(capacity + bcLatestCounterOff)
 	r.nextRecord = r.cursor
 	return r
+}
+
+// CheckBroadcastBufferLength returns an error unless length is a broadcast
+// buffer trailer plus a positive power-of-two capacity.
+func CheckBroadcastBufferLength(length int32) error {
+	capacity := length - bcTrailerLength
+	if capacity <= 0 || !isPowerOfTwo(int(capacity)) {
+		return fmt.Errorf("broadcast buffer capacity must be a positive power of two: length %d, trailer %d",
+			length, bcTrailerLength)
+	}
+	return nil
+}
+
+// loadFence orders the loads before it ahead of the loads after it, as the
+// loadFence in Java's BroadcastReceiver.validate does. An acquire load, which
+// is all GetInt64Volatile is, only stops later loads from moving before it:
+// on arm64 the loads of the record could still happen after the tail-intent
+// check and be accepted torn. A sync/atomic read-modify-write is sequentially
+// consistent, which is enough (arm64 has no cheaper fence in plain Go). x86
+// never reorders loads with each other.
+func (r *BroadcastReceiver) loadFence() {
+	if runtime.GOARCH != "amd64" {
+		r.fenceWord.Add(0)
+	}
 }
 
 // LappedCount returns the number of times the receiver was lapped.
@@ -96,6 +136,7 @@ func (r *BroadcastReceiver) Validate() bool {
 }
 
 func (r *BroadcastReceiver) validate(cursor int64) bool {
+	r.loadFence()
 	tailIntent := r.buffer.GetInt64Volatile(r.capacity + bcTailIntentCounterOff)
 	return (cursor + int64(r.capacity)) > tailIntent
 }
@@ -104,7 +145,15 @@ func (r *BroadcastReceiver) validate(cursor int64) bool {
 type CopyBroadcastReceiver struct {
 	receiver *BroadcastReceiver
 	scratch  []byte
+
+	afterCopy func() // test hook: runs between the copy and its validation
 }
+
+// LappedCount returns how many times the sender overwrote a record before the
+// receiver had read it. Each one is a lost driver message. Java throws
+// IllegalStateException("unable to keep up with broadcast"); a caller of this
+// library polls the count, as Receive has no error to return.
+func (cr *CopyBroadcastReceiver) LappedCount() int64 { return cr.receiver.lappedCount }
 
 // NewCopyBroadcastReceiver creates a copying broadcast receiver.
 func NewCopyBroadcastReceiver(receiver *BroadcastReceiver) *CopyBroadcastReceiver {
@@ -140,8 +189,16 @@ func (cr *CopyBroadcastReceiver) Receive(handler MessageHandler, limit int) int 
 			continue
 		}
 		r.buffer.GetBytes(recordOffset, cr.scratch[:recordLen])
+		if cr.afterCopy != nil {
+			cr.afterCopy()
+		}
 
-		if r.Validate() {
+		if !r.Validate() {
+			// Overwritten while it was copied: the message is lost.
+			r.lappedCount++
+			continue
+		}
+		{
 			msgTypeID := int32(cr.scratch[4]) | int32(cr.scratch[5])<<8 |
 				int32(cr.scratch[6])<<16 | int32(cr.scratch[7])<<24
 			handler(msgTypeID, cr.scratch, RecordHeaderLength, length)
