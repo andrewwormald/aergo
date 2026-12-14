@@ -196,7 +196,6 @@ func TestChallengeRoundTrip(t *testing.T) {
 	msg := Challenge{
 		ClusterSessionId: 33,
 		CorrelationId:    44,
-		LeadershipTermId: 5,
 		ChallengeData:    challengeData,
 	}
 	n := msg.Encode(buf, 0)
