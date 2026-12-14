@@ -11,6 +11,9 @@ type EgressListener interface {
 	OnMessage(cluster Cluster, timestamp int64, buffer []byte, offset int, length int)
 	OnSessionEvent(cluster Cluster, event *SessionEvent)
 	OnNewLeader(cluster Cluster, event *NewLeaderEvent)
+	// OnChallenge is called when the cluster challenges the client during
+	// connect. It returns the credentials to answer with; nil means empty
+	// credentials, as Java's default credentials supplier does.
 	OnChallenge(cluster Cluster, challenge *Challenge) []byte
 	// OnError reports a failure the poll loop encountered (subscription/
 	// publication setup, connect rejection, disconnect, send failure). The
