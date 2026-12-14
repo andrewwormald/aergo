@@ -74,6 +74,8 @@ func TestOnError(t *testing.T) {
 		subscriptions: make(map[int64]*subscriptionState),
 	}
 
+	c.publications[1] = &publicationState{correlationID: 1} // a pending add of ours
+
 	errMsg := "test error"
 	msg := make([]byte, 16+len(errMsg))
 	binary.LittleEndian.PutUint64(msg[0:], uint64(1))            // correlationID
@@ -113,7 +115,7 @@ func TestOnDriverMessageDispatch(t *testing.T) {
 
 	// Test dispatch to onError
 	errMsg := make([]byte, 16)
-	binary.LittleEndian.PutUint64(errMsg[0:], uint64(1))
+	binary.LittleEndian.PutUint64(errMsg[0:], uint64(corrID)) // the subscription's own command
 	binary.LittleEndian.PutUint32(errMsg[8:], uint32(1))
 
 	c.onDriverMessage(RespOnError, errMsg, 0, int32(len(errMsg)))

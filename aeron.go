@@ -206,15 +206,7 @@ func (c *Aeron) AddSubscription(channel string, streamID int32) (*Subscription, 
 // tryFindHeartbeatCounter searches for our heartbeat counter after the driver
 // has registered our client (triggered by the first successful command).
 func (c *Aeron) tryFindHeartbeatCounter() {
-	cond := c.conductor
-	if cond.heartbeatCounterId >= 0 {
-		return // already found
-	}
-	cond.heartbeatCounterId = FindHeartbeatCounter(
-		cond.cnc.CounterMetadata, cond.cnc.CounterValues, cond.clientID)
-	if cond.heartbeatCounterId >= 0 {
-		UpdateHeartbeatCounter(cond.cnc.CounterValues, cond.heartbeatCounterId)
-	}
+	c.conductor.tryFindHeartbeatCounter()
 }
 
 // NextCorrelationId returns an id that is unique across this client and the
