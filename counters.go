@@ -62,3 +62,64 @@ func UpdateHeartbeatCounter(valuesBuf *AtomicBuffer, counterId int32) {
 	offset := counterId * CounterValueLength
 	valuesBuf.PutInt64Ordered(offset, time.Now().UnixMilli())
 }
+
+const (
+	// LocalSocketAddressStatusTypeID is AeronCounters.DRIVER_LOCAL_SOCKET_ADDRESS_STATUS_TYPE_ID.
+	// Its key is: int32 channel status counter id, int32 address length, then
+	// the "host:port" bytes the channel endpoint is bound to.
+	LocalSocketAddressStatusTypeID = 14
+
+	// ChannelEndpointStatusActive is ChannelEndpointStatus.ACTIVE: the value of
+	// a channel status counter once the endpoint is open.
+	ChannelEndpointStatusActive int64 = 1
+)
+
+// ChannelStatus reads the status counter with the given id (a publication's or
+// subscription's channel status indicator id).
+func ChannelStatus(valuesBuf *AtomicBuffer, counterID int32) int64 {
+	offset := counterID * CounterValueLength
+	if counterID < 0 || offset+CounterValueLength > valuesBuf.Capacity() {
+		return -1
+	}
+	return valuesBuf.GetInt64Volatile(offset)
+}
+
+// FindLocalSocketAddresses returns the "host:port" local socket addresses bound
+// for a channel endpoint, as Java's LocalSocketAddressStatus.findAddresses
+// does: one entry for each active local-socket-address counter whose key names
+// channelStatusID. It is how a client learns the port an endpoint=host:0
+// channel was given.
+func FindLocalSocketAddresses(metaBuf, valuesBuf *AtomicBuffer, channelStatusID int32) []string {
+	if ChannelStatus(valuesBuf, channelStatusID) != ChannelEndpointStatusActive {
+		return nil
+	}
+	var addrs []string
+	maxCounterID := (valuesBuf.Capacity() / CounterValueLength) - 1
+	for id := int32(0); id <= maxCounterID; id++ {
+		metaOffset := id * CounterMetadataLength
+		if metaOffset+CounterMetadataLength > metaBuf.Capacity() {
+			break
+		}
+		state := metaBuf.GetInt32Volatile(metaOffset + CounterStateOffset)
+		if state == CounterRecordUnused {
+			break
+		}
+		if state != CounterRecordAllocated ||
+			metaBuf.GetInt32(metaOffset+CounterTypeIdOffset) != LocalSocketAddressStatusTypeID {
+			continue
+		}
+		key := metaOffset + CounterKeyOffset
+		if metaBuf.GetInt32(key) != channelStatusID ||
+			ChannelStatus(valuesBuf, id) != ChannelEndpointStatusActive {
+			continue
+		}
+		n := metaBuf.GetInt32(key + 4)
+		if n <= 0 || n > CounterLabelOffset-CounterKeyOffset-8 {
+			continue
+		}
+		dst := make([]byte, n)
+		metaBuf.GetBytes(key+8, dst)
+		addrs = append(addrs, string(dst))
+	}
+	return addrs
+}

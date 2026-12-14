@@ -169,6 +169,12 @@ func (g *goldenListener) OnSessionEvent(_ Cluster, e *SessionEvent) { g.events =
 func TestEgressNewLeaderEventFromJavaSetsTerm(t *testing.T) {
 	c, pub, _ := newEgressTestCluster(StateConnected)
 	c.clusterSessionId = goldenSession // the event is for this session
+	var uris []string
+	c.addIngress = func(uri string) (*Publication, error) {
+		uris = append(uris, uri)
+		p, _, _ := newFragPair(fragTestTermLen)
+		return p, nil
+	}
 	g := &goldenListener{}
 	c.cfg.Listener = g
 
@@ -186,6 +192,11 @@ func TestEgressNewLeaderEventFromJavaSetsTerm(t *testing.T) {
 	}
 	if c.leaderMemberId != 2 {
 		t.Errorf("leader member = %d, want 2", c.leaderMemberId)
+	}
+	// The endpoint list in the event ("0=h0:1,1=h1:2") names members the client
+	// had no publication to.
+	if len(uris) != 2 || uris[0] != "aeron:udp?endpoint=h0:1" || uris[1] != "aeron:udp?endpoint=h1:2" {
+		t.Errorf("ingress publications created for %v", uris)
 	}
 	if g.leaders[0].ClusterSessionId != goldenSession || g.leaders[0].LeadershipTermId != goldenTerm {
 		t.Errorf("event: %+v", g.leaders[0])
