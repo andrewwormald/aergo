@@ -248,3 +248,14 @@ func (s *Subscription) Close() {
 		}
 	}
 }
+
+// livePosition is the end position of the last frame polled from the stream's
+// only image, which is the position it was joined at until a frame is polled.
+// ok is false with no image or several. It is read by the goroutine that polls.
+func (s *Subscription) livePosition() (int64, bool) {
+	snap := s.state.snapshot.Load()
+	if snap == nil || len(*snap) != 1 {
+		return 0, false
+	}
+	return (*snap)[0].subscriberPosition, true
+}

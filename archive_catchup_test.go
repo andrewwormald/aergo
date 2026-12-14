@@ -32,6 +32,8 @@ type scriptedPoller struct {
 	perPoll int
 	onPoll  func(p *scriptedPoller)
 	closed  bool
+
+	position func() int64 // see livePosition; nil means no position is known
 }
 
 func (p *scriptedPoller) add(k int64) { p.queue = append(p.queue, testFrame(k)) }
@@ -52,6 +54,15 @@ func (p *scriptedPoller) Poll(handler FragmentHandler, limit int) int {
 }
 
 func (p *scriptedPoller) Close() { p.closed = true }
+
+// livePosition makes a scriptedPoller an archiveLivePositioner when a test
+// sets position: where the stream was joined, and how far it has read.
+func (p *scriptedPoller) livePosition() (int64, bool) {
+	if p.position == nil {
+		return 0, false
+	}
+	return p.position(), true
+}
 
 // liveSource produces one new live frame per poll, from first to last.
 func liveSource(first, last int64, perPoll int) *scriptedPoller {
@@ -124,6 +135,7 @@ func TestCatchUpMergesTheReplayIntoTheLiveStream(t *testing.T) {
 	pollUntil(t, c, d, func() bool { return len(d.ks) >= 80 })
 
 	requireContiguous(t, d.ks, 1)
+	c.Close() // waits for the stop the merge asked for
 	if !c.Merged() || !replay.closed || stops != 1 {
 		t.Errorf("merged=%v replayClosed=%v stops=%d, want merged, closed, one stop", c.Merged(), replay.closed, stops)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -78,6 +79,16 @@ type archiveFramePoller interface {
 	Close()
 }
 
+// archiveLivePositioner is implemented by a live source that can say how far
+// it has read. Without it the catch-up merges only when a live frame is
+// buffered.
+type archiveLivePositioner interface {
+	// livePosition is the end position of the last frame polled from the
+	// stream, or the position the stream was joined at before any: ok is false
+	// when there is no image, or more than one.
+	livePosition() (position int64, ok bool)
+}
+
 type catchUpFrame struct {
 	header  Header
 	payload []byte
@@ -90,6 +101,7 @@ type ArchiveCatchUp struct {
 	live       archiveFramePoller
 	replay     archiveFramePoller
 	stopReplay func() error
+	stopping   sync.WaitGroup // stopReplay calls in flight
 
 	maxBuffered  int
 	stallTimeout time.Duration
@@ -116,6 +128,15 @@ func (a *Archive) CatchUp(ctx context.Context, live *Subscription, cfg ArchiveCa
 	if cfg.ReplayChannel == "" {
 		return nil, errors.New("aergo: ArchiveCatchUpConfig.ReplayChannel is required")
 	}
+	// A recording is replayed from its own start when the position is null, but
+	// the catch-up needs to know where that is: a recording with nothing in it
+	// delivers no frame to learn it from. Ask the archive. If it cannot say,
+	// the position is learned from the first frame, as before.
+	if cfg.StartPosition < 0 {
+		if start, ok := a.recordingStartPosition(ctx, cfg.RecordingId, live.StreamID()); ok {
+			cfg.StartPosition = start
+		}
+	}
 	sub, replayId, err := a.Replay(ctx, cfg.RecordingId, cfg.StartPosition, ArchiveReplayAllAndFollow, cfg.ReplayChannel, cfg.ReplayStreamId)
 	if err != nil {
 		return nil, err
@@ -126,6 +147,15 @@ func (a *Archive) CatchUp(ctx context.Context, live *Subscription, cfg ArchiveCa
 		return a.StopReplay(stopCtx, replayId)
 	}
 	return newArchiveCatchUp(live, sub, stop, cfg), nil
+}
+
+// recordingStartPosition returns the position a recording starts at.
+func (a *Archive) recordingStartPosition(ctx context.Context, recordingId int64, streamId int32) (int64, bool) {
+	descs, err := a.ListRecordingsForUri(ctx, recordingId, 1, "", streamId)
+	if err != nil || len(descs) == 0 || descs[0].RecordingId != recordingId {
+		return 0, false
+	}
+	return descs[0].StartPosition, true
 }
 
 func newArchiveCatchUp(live, replay archiveFramePoller, stopReplay func() error, cfg ArchiveCatchUpConfig) *ArchiveCatchUp {
@@ -152,8 +182,9 @@ func newArchiveCatchUp(live, replay archiveFramePoller, stopReplay func() error,
 }
 
 // Position returns the end position of the last frame delivered: the position
-// to save, and to catch up from again after a failure. It is -1 until a frame
-// has been delivered when the catch-up started from the beginning.
+// to save, and to catch up from again after a failure. When the catch-up
+// started from the beginning (ArchiveNullPosition) it is the recording's start
+// position before the first frame, or -1 if the archive could not say.
 func (c *ArchiveCatchUp) Position() int64 { return c.position }
 
 // Merged reports whether the catch-up has handed over to the live stream.
@@ -213,6 +244,7 @@ func (c *ArchiveCatchUp) Poll(handler FragmentHandler, fragmentLimit int) (int, 
 	c.live.Poll(c.bufferLive, fragmentLimit)
 	n = c.replay.Poll(c.replayHandler(handler), fragmentLimit)
 	if c.err != nil {
+		c.releaseReplay()
 		return n, c.err
 	}
 
@@ -223,6 +255,7 @@ func (c *ArchiveCatchUp) Poll(handler FragmentHandler, fragmentLimit int) (int, 
 		c.lastProgress = time.Now()
 	} else if time.Since(c.lastProgress) > c.stallTimeout {
 		c.err = ErrArchiveCatchUpStalled
+		c.releaseReplay()
 	}
 	return n, c.err
 }
@@ -272,7 +305,20 @@ func (c *ArchiveCatchUp) replayHandler(handler FragmentHandler) FragmentHandler 
 // tryMerge hands over to the live stream when the replay has reached the start
 // of the buffered live frames.
 func (c *ArchiveCatchUp) tryMerge() bool {
-	if len(c.queue) == 0 || c.position < 0 {
+	if c.position < 0 {
+		return false
+	}
+	if len(c.queue) == 0 {
+		// Nothing is buffered, because the live stream is idle. The replay is
+		// done when it has reached everything the live stream has been seen to
+		// carry (Java's ReplayMerge also merges by position, not on a frame):
+		// what is published next starts there or earlier.
+		if p, ok := c.live.(archiveLivePositioner); ok {
+			if livePos, known := p.livePosition(); known && c.position >= livePos {
+				c.merge()
+				return true
+			}
+		}
 		return false
 	}
 	if StreamGap(c.position, &c.queue[0].header) > 0 {
@@ -301,15 +347,34 @@ func (c *ArchiveCatchUp) tryMerge() bool {
 		c.queuedBytes += len(c.queue[i].payload)
 	}
 
-	c.merged = true
-	if c.replay != nil {
-		if c.stopReplay != nil {
-			_ = c.stopReplay() // best effort: the replay ends by itself if the archive is gone
-		}
-		c.replay.Close()
-		c.replay = nil
-	}
+	c.merge()
 	return true
+}
+
+// merge hands over to the live stream.
+func (c *ArchiveCatchUp) merge() {
+	c.merged = true
+	c.releaseReplay()
+}
+
+// releaseReplay closes the replay subscription and tells the archive to stop the
+// replay. The stop is a request and an answer over the control session, which
+// takes as long as the archive takes to reply (up to the message timeout), so
+// it is done off the polling goroutine: Poll must not wait for it. It is best
+// effort: the replay ends by itself if the archive is gone. Close waits for it.
+func (c *ArchiveCatchUp) releaseReplay() {
+	if c.replay == nil {
+		return
+	}
+	c.replay.Close()
+	c.replay = nil
+	if stop := c.stopReplay; stop != nil {
+		c.stopping.Add(1)
+		go func() {
+			defer c.stopping.Done()
+			_ = stop()
+		}()
+	}
 }
 
 // deliverQueued hands the buffered live frames to handler, oldest first.
@@ -350,19 +415,15 @@ func (c *ArchiveCatchUp) liveHandler(handler FragmentHandler) FragmentHandler {
 	}
 }
 
-// Close stops the replay if it is still running. It does not close the live
+// Close stops the replay if it is still running, and waits for the archive to
+// answer the stop. It does not close the live
 // subscription, which the caller owns. It is safe to call more than once.
 func (c *ArchiveCatchUp) Close() error {
 	if c.closed {
 		return nil
 	}
 	c.closed = true
-	if c.replay != nil {
-		if c.stopReplay != nil {
-			_ = c.stopReplay()
-		}
-		c.replay.Close()
-		c.replay = nil
-	}
+	c.releaseReplay()
+	c.stopping.Wait()
 	return nil
 }
