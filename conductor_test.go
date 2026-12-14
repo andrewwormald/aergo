@@ -3,7 +3,6 @@ package aergo
 import (
 	"encoding/binary"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -453,11 +452,7 @@ func TestDoWorkTerminatesOnStaleDriverHeartbeat(t *testing.T) {
 func TestOnAvailableImageParsesSourceIdentity(t *testing.T) {
 	// onAvailableImage maps the log file, so back the message with a real
 	// (temp) file shaped like a driver log buffer.
-	const termLen = int32(4 * 1024)
-	logFile := filepath.Join(t.TempDir(), "image.logbuffer")
-	if err := os.WriteFile(logFile, make([]byte, int(PartitionCount*termLen)+LogMetaDataLength), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	logFile := writeLogFile(t, 64*1024)
 
 	c := &Conductor{
 		publications:  make(map[int64]*publicationState),
@@ -565,10 +560,7 @@ func TestConductorCloseRacesWithDoWorkSafely(t *testing.T) {
 // reply is handled, as when DoWork runs in the background during AddPublication.
 func TestOnNewPublicationReadyImpliesLogBuffers(t *testing.T) {
 	const termLen = 64 * 1024
-	logFile := filepath.Join(t.TempDir(), "pub.logbuffer")
-	if err := os.WriteFile(logFile, make([]byte, 3*termLen+LogMetaDataLength), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	logFile := writeLogFile(t, 64*1024)
 
 	for i := 0; i < 200; i++ {
 		c := &Conductor{
@@ -631,10 +623,7 @@ func TestOnNewPublicationMapFailureIsNotReady(t *testing.T) {
 // A publication and the image of a subscription on the same stream use the
 // same log file; the client maps it once and unmaps it when both are done.
 func TestLogBuffersAreSharedAndReferenceCounted(t *testing.T) {
-	logFile := filepath.Join(t.TempDir(), "shared.logbuffer")
-	if err := os.WriteFile(logFile, make([]byte, 3*64*1024+LogMetaDataLength), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	logFile := writeLogFile(t, 64*1024)
 	c := &Conductor{}
 
 	a, err := c.acquireLog(logFile)
@@ -675,10 +664,7 @@ func TestLogBuffersAreSharedAndReferenceCounted(t *testing.T) {
 // A log whose reference is given up stays mapped for the linger period, so a
 // goroutine still using it does not fault, and is unmapped after.
 func TestLingeringLogIsUnmappedOnlyAfterTheLinger(t *testing.T) {
-	logFile := filepath.Join(t.TempDir(), "linger.logbuffer")
-	if err := os.WriteFile(logFile, make([]byte, 3*64*1024+LogMetaDataLength), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	logFile := writeLogFile(t, 64*1024)
 	c := &Conductor{}
 	lb, err := c.acquireLog(logFile)
 	if err != nil {
@@ -705,10 +691,7 @@ func TestLingeringLogIsUnmappedOnlyAfterTheLinger(t *testing.T) {
 // Closing a publication gives up its reference once; closing the conductor
 // afterwards must not release it again.
 func TestPublicationCloseReleasesItsLogOnce(t *testing.T) {
-	logFile := filepath.Join(t.TempDir(), "pub.logbuffer")
-	if err := os.WriteFile(logFile, make([]byte, 3*64*1024+LogMetaDataLength), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	logFile := writeLogFile(t, 64*1024)
 	c := &Conductor{}
 	lb, err := c.acquireLog(logFile)
 	if err != nil {

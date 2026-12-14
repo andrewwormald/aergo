@@ -11,10 +11,32 @@ import (
 	"time"
 )
 
+// writeLogFile writes a log file the way a driver does: the term length and
+// page size in the metadata section at the end of the file.
 func writeLogFile(t *testing.T, termLen int) string {
 	t.Helper()
+	return writeLogFileSized(t, termLen, 4096, 3*termLen+LogMetaDataLength)
+}
+
+// writeLogFileSized is writeLogFile with the page size and file length chosen.
+func writeLogFileSized(t *testing.T, termLen, pageSize, fileLen int) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "x.logbuffer")
-	if err := os.WriteFile(path, make([]byte, 3*termLen+LogMetaDataLength), 0o600); err != nil {
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(int64(fileLen)); err != nil { // sparse
+		t.Fatal(err)
+	}
+	meta := make([]byte, 16)
+	binary.LittleEndian.PutUint32(meta[0:], uint32(termLen))
+	binary.LittleEndian.PutUint32(meta[4:], uint32(pageSize))
+	if _, err := f.WriteAt(meta[:4], int64(fileLen-LogMetaDataLength+MetaTermLenOff)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(meta[4:8], int64(fileLen-LogMetaDataLength+MetaPageSizeOff)); err != nil {
 		t.Fatal(err)
 	}
 	return path

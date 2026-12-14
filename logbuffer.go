@@ -99,7 +99,42 @@ type LogBuffers struct {
 	heapData []byte //nolint:unused // referenced only for GC liveness, never read
 }
 
+// Limits on a log's term length and page size (Java LogBufferDescriptor
+// TERM_MIN_LENGTH, TERM_MAX_LENGTH, PAGE_MIN_SIZE, PAGE_MAX_SIZE).
+const (
+	TermMinLength = 64 * 1024
+	TermMaxLength = 1024 * 1024 * 1024
+	PageMinSize   = 4 * 1024
+	PageMaxSize   = 1024 * 1024 * 1024
+)
+
+// partitionOffset is where term i starts in a log file. A term can be 1 GiB,
+// so the offset of the third does not fit in an int32.
+func partitionOffset(i int, termLen int32) int { return i * int(termLen) }
+
+// checkTermLength and checkPageSize are Java's LogBufferDescriptor checks.
+func checkTermLength(termLen int32) error {
+	if termLen < TermMinLength || termLen > TermMaxLength || !isPowerOfTwo(int(termLen)) {
+		return fmt.Errorf("term length %d is not a power of two between %d and %d",
+			termLen, TermMinLength, TermMaxLength)
+	}
+	return nil
+}
+
+func checkPageSize(pageSize int32) error {
+	if pageSize < PageMinSize || pageSize > PageMaxSize || !isPowerOfTwo(int(pageSize)) {
+		return fmt.Errorf("page size %d is not a power of two between %d and %d",
+			pageSize, PageMinSize, PageMaxSize)
+	}
+	return nil
+}
+
 // MapLogBuffers opens and memory-maps a log buffer file.
+//
+// The metadata section is the last LogMetaDataLength bytes of the file, and
+// the term length comes from it, as in Java's LogBuffers: the file is rounded
+// up to the page size (a page larger than 4 KiB is possible), so its length
+// does not give the term length.
 func MapLogBuffers(path string) (*LogBuffers, error) {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
@@ -111,23 +146,37 @@ func MapLogBuffers(path string) (*LogBuffers, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stat log buffer: %w", err)
 	}
+	fileLen := fi.Size()
+	if fileLen < LogMetaDataLength {
+		return nil, fmt.Errorf("log buffer %s is %d bytes, less than the minimum of %d",
+			path, fileLen, LogMetaDataLength)
+	}
 
-	data, err := syscall.Mmap(int(f.Fd()), 0, int(fi.Size()),
+	data, err := syscall.Mmap(int(f.Fd()), 0, int(fileLen),
 		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
 		return nil, fmt.Errorf("mmap log buffer: %w", err)
 	}
 
-	fileLen := int32(fi.Size())
-	termLen := (fileLen - LogMetaDataLength) / PartitionCount
-
-	lb := &LogBuffers{data: data, termLen: termLen}
-	for i := 0; i < PartitionCount; i++ {
-		offset := int32(i) * termLen
-		lb.terms[i] = WrapPtr(unsafe.Pointer(&data[offset]), termLen)
+	meta := WrapPtr(unsafe.Pointer(&data[int(fileLen)-LogMetaDataLength]), LogMetaDataLength)
+	termLen := meta.GetInt32(MetaTermLenOff)
+	err = checkTermLength(termLen)
+	if err == nil {
+		err = checkPageSize(meta.GetInt32(MetaPageSizeOff))
 	}
-	lb.meta = WrapPtr(unsafe.Pointer(&data[fileLen-LogMetaDataLength]), LogMetaDataLength)
+	if err == nil && int64(partitionOffset(PartitionCount, termLen))+LogMetaDataLength > fileLen {
+		err = fmt.Errorf("log buffer is %d bytes, too short for %d terms of %d bytes",
+			fileLen, PartitionCount, termLen)
+	}
+	if err != nil {
+		syscall.Munmap(data)
+		return nil, fmt.Errorf("log buffer %s: %w", path, err)
+	}
 
+	lb := &LogBuffers{data: data, termLen: termLen, meta: meta}
+	for i := 0; i < PartitionCount; i++ {
+		lb.terms[i] = WrapPtr(unsafe.Pointer(&data[partitionOffset(i, termLen)]), termLen)
+	}
 	return lb, nil
 }
 
