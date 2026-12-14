@@ -2,6 +2,7 @@ package aergo
 
 import (
 	"fmt"
+	"strings"
 	"sync/atomic"
 )
 
@@ -170,6 +171,43 @@ func (s *Subscription) SetUnavailableImageHandler(fn func(sessionID int32)) {
 
 // StreamID returns the stream identifier.
 func (s *Subscription) StreamID() int32 { return s.streamID }
+
+// TryResolveChannelEndpointPort returns the channel with its endpoint's
+// wildcard port (endpoint=host:0) replaced by the port the driver bound, as
+// Java's Subscription.tryResolveChannelEndpointPort does. It returns ok=false
+// while the endpoint is not yet open; a channel with no wildcard port is
+// returned unchanged once the endpoint is open.
+func (s *Subscription) TryResolveChannelEndpointPort() (channel string, ok bool) {
+	c := s.conductor
+	if c == nil || c.cnc == nil {
+		return "", false
+	}
+	c.mu.Lock()
+	statusID := s.state.channelStatusID
+	ready := s.state.ready
+	c.mu.Unlock()
+	if !ready {
+		return "", false
+	}
+	if ChannelStatus(c.cnc.CounterValues, statusID) != ChannelEndpointStatusActive {
+		return "", false
+	}
+	base, query, hasQuery := strings.Cut(s.channel, "?")
+	if !hasQuery {
+		return s.channel, true
+	}
+	parts := strings.Split(query, "|")
+	for i, p := range parts {
+		if endpoint, found := strings.CutPrefix(p, "endpoint="); found && strings.HasSuffix(endpoint, ":0") {
+			addrs := FindLocalSocketAddresses(c.cnc.CounterMetadata, c.cnc.CounterValues, statusID)
+			if len(addrs) == 1 {
+				parts[i] = "endpoint=" + addrs[0]
+			}
+			return base + "?" + strings.Join(parts, "|"), true
+		}
+	}
+	return s.channel, true
+}
 
 // Close releases the subscription.
 func (s *Subscription) Close() {

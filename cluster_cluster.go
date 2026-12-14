@@ -3,6 +3,7 @@ package aergo
 import (
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,6 +80,11 @@ type ClusterConfig struct {
 	AutoReconnect         bool
 	SendBufSize           int
 	LockOSThread          bool
+
+	// Credentials are sent in the connect request. A cluster that
+	// authenticates from them lets the client straight in; one that wants a
+	// challenge answered still calls Listener.OnChallenge.
+	Credentials []byte
 }
 
 func DefaultClusterConfig() ClusterConfig {
@@ -142,6 +148,15 @@ type AeronCluster struct {
 	osThreadLocked    bool
 	redirectAttempts  int
 
+	// egressChannel is the channel sent to the cluster to reply on: the
+	// configured one with a wildcard endpoint port (host:0) resolved to the
+	// port the driver bound.
+	egressChannel string
+
+	// addIngress creates an ingress publication. Nil means the Aeron client's;
+	// tests replace it.
+	addIngress func(uri string) (*Publication, error)
+
 	// challengeResponse is an encoded ChallengeResponse waiting to be offered
 	// (the first offer can be back pressured). It is cleared once sent.
 	challengeResponse []byte
@@ -156,6 +171,9 @@ func NewCluster(cfg ClusterConfig) (*AeronCluster, error) {
 	// and from Subscription.Poll, and the cluster runs both only inside Poll,
 	// on the polling goroutine. Connect runs neither, so cluster is set by the
 	// first call; the nil check is a guard, not a path in use.
+	if cfg.Listener == nil {
+		cfg.Listener = &NoopListener{}
+	}
 	var cluster *AeronCluster
 	ac, err := Connect(WithDir(cfg.AeronDir), WithErrorHandler(func(err error) {
 		if cluster != nil {
@@ -264,7 +282,14 @@ func (c *AeronCluster) LeaderMemberId() int32   { return c.leaderMemberId }
 func (c *AeronCluster) ClusterSessionId() int64 { return c.clusterSessionId }
 func (c *AeronCluster) LeadershipTermId() int64 { return c.leadershipTermId }
 
+// Close ends the client. A client still in a session sends a close request
+// first, so the cluster ends the session now instead of when it times out, as
+// Java's AeronCluster.close does. GracefulClose and polling until the state is
+// StateClosed is the way to also see the cluster's reply.
 func (c *AeronCluster) Close() error {
+	if c.state == StateConnected {
+		c.sendCloseRequest()
+	}
 	c.state = StateClosed
 	if c.egressSub != nil {
 		c.egressSub.Close()
@@ -307,10 +332,25 @@ func (c *AeronCluster) useEgressSubscription(sub *Subscription) {
 	sub.SetUnavailableImageHandler(c.onEgressImageUnavailable)
 }
 
+// awaitSubscriptionConnected waits for the egress endpoint to open, so that a
+// wildcard port (endpoint=host:0) has been bound and can be told to the
+// cluster: it replies to the channel in the connect request, and port 0 is
+// nowhere. As in Java's AsyncConnect, a channel with no wildcard port waits for
+// the same thing, which is quick.
 func (c *AeronCluster) awaitSubscriptionConnected() int {
-	// With native client, subscription is ready when the conductor confirms it
-	c.state = StateCreateIngressPublications
-	return 1
+	if c.egressSub == nil {
+		c.handleDisconnect("no egress subscription")
+		return 0
+	}
+	if resolved, ok := c.egressSub.TryResolveChannelEndpointPort(); ok {
+		c.egressChannel = resolved
+		c.state = StateCreateIngressPublications
+		return 1
+	}
+	if c.isConnectTimedOut() {
+		c.handleDisconnect("egress subscription connect timeout")
+	}
+	return 0
 }
 
 func (c *AeronCluster) createIngressPublications() int {
@@ -319,7 +359,7 @@ func (c *AeronCluster) createIngressPublications() int {
 	add := func(memberID int32, uri string) {
 		// Exclusive, as in Java's AeronCluster: the client is driven from one
 		// goroutine, so each ingress publication has a single writer.
-		pub, err := c.aeronClient.AddExclusivePublication(uri, c.cfg.IngressStreamId)
+		pub, err := c.newIngressPublication(uri)
 		if err != nil {
 			c.cfg.Listener.OnError(c, fmt.Errorf("create ingress publication to member %d: %w", memberID, err))
 			return
@@ -344,6 +384,57 @@ func (c *AeronCluster) createIngressPublications() int {
 	}
 	c.state = StateAwaitPublicationConnected
 	return 1
+}
+
+func (c *AeronCluster) newIngressPublication(uri string) (*Publication, error) {
+	if c.addIngress != nil {
+		return c.addIngress(uri)
+	}
+	return c.aeronClient.AddExclusivePublication(uri, c.cfg.IngressStreamId)
+}
+
+// applyIngressEndpoints adds a publication for each member in an endpoint list
+// ("0=host:port,1=host:port") the cluster sent in a redirect or new leader
+// event, that this client has none for. As in Java, that is how a client learns
+// a leader it was not configured with.
+func (c *AeronCluster) applyIngressEndpoints(endpoints string) {
+	for _, m := range parseIngressEndpoints(endpoints) {
+		known := false
+		for _, id := range c.ingressMembers {
+			if id == m.MemberId {
+				known = true
+				break
+			}
+		}
+		if known {
+			continue
+		}
+		pub, err := c.newIngressPublication(ingressChannelFor(c.cfg.IngressChannel, m.Endpoint))
+		if err != nil {
+			c.cfg.Listener.OnError(c, fmt.Errorf("create ingress publication to member %d: %w", m.MemberId, err))
+			continue
+		}
+		c.ingressPubs = append(c.ingressPubs, pub)
+		c.ingressMembers = append(c.ingressMembers, m.MemberId)
+	}
+}
+
+// parseIngressEndpoints reads "0=host:port,1=host:port". Entries that are not
+// id=endpoint are skipped.
+func parseIngressEndpoints(s string) []ClusterMember {
+	var out []ClusterMember
+	for _, kv := range strings.Split(s, ",") {
+		idStr, endpoint, ok := strings.Cut(strings.TrimSpace(kv), "=")
+		if !ok || endpoint == "" {
+			continue
+		}
+		id, err := strconv.ParseInt(idStr, 10, 32)
+		if err != nil {
+			continue
+		}
+		out = append(out, ClusterMember{MemberId: int32(id), Endpoint: endpoint})
+	}
+	return out
 }
 
 // ingressChannelFor returns the ingress channel for a member: template with
@@ -386,8 +477,8 @@ func (c *AeronCluster) sendConnectRequest() int {
 		CorrelationId:      c.correlationId,
 		ResponseStreamId:   c.cfg.EgressStreamId,
 		Version:            ProtocolSemanticVersion,
-		ResponseChannel:    c.cfg.EgressChannel,
-		EncodedCredentials: nil,
+		ResponseChannel:    c.egressChannelOrConfigured(),
+		EncodedCredentials: c.cfg.Credentials,
 	}
 	n := req.Encode(c.sendBuf, 0)
 
@@ -412,6 +503,15 @@ func (c *AeronCluster) sendConnectRequest() int {
 		c.handleDisconnect("connect request timeout")
 	}
 	return 0
+}
+
+// egressChannelOrConfigured is the resolved egress channel, or the configured
+// one when none was resolved (a test that skips the subscription step).
+func (c *AeronCluster) egressChannelOrConfigured() string {
+	if c.egressChannel != "" {
+		return c.egressChannel
+	}
+	return c.cfg.EgressChannel
 }
 
 func (c *AeronCluster) awaitConnectReply() int {
@@ -551,11 +651,15 @@ func (c *AeronCluster) onConnectReplyMessage(buffer []byte) {
 				c.redirectAttempts++
 				c.leaderMemberId = evt.LeaderMemberId
 				c.leaderKnown = true
+				c.applyIngressEndpoints(evt.Detail)
 				c.cfg.Listener.OnSessionEvent(c, &evt)
 				c.state = StateSendConnectRequest
 			} else {
+				// An authentication failure, an error or a redirect loop is the
+				// cluster's answer, and asking again gets the same one: end the
+				// attempt instead of reconnecting for ever. Java throws here.
 				c.cfg.Listener.OnSessionEvent(c, &evt)
-				c.handleDisconnect(fmt.Sprintf("rejected: %s", evt.Detail))
+				c.fail(rejectionError(&evt))
 			}
 		}
 	}
@@ -611,6 +715,7 @@ func (c *AeronCluster) onConnectedMessage(buffer []byte) {
 		c.leaderMemberId = evt.LeaderMemberId
 		c.leaderKnown = true
 		c.leadershipTermId = evt.LeadershipTermId
+		c.applyIngressEndpoints(evt.IngressEndpoints)
 		c.cfg.Listener.OnNewLeader(c, &evt)
 
 	default:
@@ -715,6 +820,34 @@ func (c *AeronCluster) sendKeepAlive() {
 	if pub := c.leaderPublication(); pub != nil {
 		_, _ = pub.Offer(c.sendBuf[:n]) // best effort: the next interval retries
 	}
+}
+
+// rejectionError is the error for a connect reply that is not OK or a
+// redirect: ErrAuthenticationRejected for a rejected login, ErrConnectRejected
+// for anything else (an ERROR event, or too many redirects).
+func rejectionError(evt *SessionEvent) error {
+	if evt.Code == EventCodeAuthenticationRejected {
+		return fmt.Errorf("%w: %s", ErrAuthenticationRejected, evt.Detail)
+	}
+	return fmt.Errorf("%w: code %d: %s", ErrConnectRejected, evt.Code, evt.Detail)
+}
+
+// fail ends the client for a reason that retrying will not change: it reports
+// err, lets go of the egress and ingress, and closes, without reconnecting.
+func (c *AeronCluster) fail(err error) {
+	c.cfg.Listener.OnError(c, err)
+	if c.egressSub != nil {
+		c.egressSub.Close()
+		c.egressSub = nil
+	}
+	for _, pub := range c.ingressPubs {
+		pub.Close()
+	}
+	c.ingressPubs = nil
+	c.ingressMembers = c.ingressMembers[:0]
+	c.leaderKnown = false
+	c.challengeResponse = nil
+	c.state = StateClosed
 }
 
 func (c *AeronCluster) handleDisconnect(reason string) {

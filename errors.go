@@ -47,6 +47,17 @@ var ErrMessageTooLong = errors.New("message too long")
 // run of them.
 var ErrCorruptFrame = errors.New("corrupt frame")
 
+// ErrAuthenticationRejected is matched (errors.Is) by the error reported to
+// the listener, and the client then closes, when the cluster rejects the
+// credentials in a connect (an AUTHENTICATION_REJECTED session event). The
+// client does not reconnect: the same credentials get the same answer.
+var ErrAuthenticationRejected = errors.New("cluster rejected the credentials")
+
+// ErrConnectRejected is matched (errors.Is) by the error reported when the
+// cluster answers a connect with an ERROR event, or redirects the client more
+// times than it follows. The client closes without reconnecting.
+var ErrConnectRejected = errors.New("cluster rejected the connect request")
+
 // MessageTooLongError reports a message longer than the publication allows.
 // Mirrors the IllegalArgumentException Java's Publication.offer and tryClaim
 // throw ("message exceeds maxMessageLength", "claim exceeds

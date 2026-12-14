@@ -22,4 +22,4 @@ grep -q "role change: LEADER" "$LOG" || { echo "cluster did not become leader"; 
 DIR="$(sed -n 's/.*aeron dir (media driver shared memory): //p' "$LOG" | head -1)"
 cd "$HERE/../.."
 AERGO_CLUSTER_DIR="$DIR" AERGO_CLUSTER_LOG="$LOG" AERGO_CLUSTER_ANSWER=secret \
-  go test -count=1 -v -run 'TestLiveJavaClusterAuth|TestLiveJavaClusterSession' .
+  go test -count=1 -v -run 'TestLiveJavaCluster' .

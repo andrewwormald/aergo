@@ -55,9 +55,16 @@ public final class AuthClusterNode
 
     static final class ChallengeAuthenticator implements Authenticator
     {
+        private final java.util.Set<Long> preAuthenticated = new java.util.HashSet<>();
+
         public void onConnectRequest(final long sessionId, final byte[] credentials, final long nowMs)
         {
             System.out.println("auth connect request: session=" + sessionId + " credentials=" + credentials.length + " bytes");
+            // Credentials given up front that match skip the challenge.
+            if (Arrays.equals(SECRET, credentials))
+            {
+                preAuthenticated.add(sessionId);
+            }
         }
 
         public void onChallengeResponse(final long sessionId, final byte[] credentials, final long nowMs)
@@ -70,6 +77,12 @@ public final class AuthClusterNode
 
         public void onConnectedSession(final SessionProxy proxy, final long nowMs)
         {
+            if (preAuthenticated.remove(proxy.sessionId()))
+            {
+                System.out.println("auth accepted up front: session=" + proxy.sessionId());
+                proxy.authenticate(new byte[0]);
+                return;
+            }
             proxy.challenge(CHALLENGE);
         }
 
