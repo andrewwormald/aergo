@@ -13,7 +13,8 @@ JAR="$WORK/aeron-all-1.47.0.jar"
 curl -sSfL -o "$JAR" https://repo1.maven.org/maven2/io/aeron/aeron-all/1.47.0/aeron-all-1.47.0.jar
 "$JAVA_HOME/bin/javac" -proc:none -cp "$JAR" -d "$WORK" "$HERE/AuthClusterNode.java"
 LOG="$WORK/cluster.log"
-"$JAVA_HOME/bin/java" --add-opens java.base/jdk.internal.misc=ALL-UNNAMED -cp "$JAR:$WORK" AuthClusterNode >"$LOG" 2>&1 &
+# Run in $WORK: the node writes its archive and cluster dirs to its working dir.
+(cd "$WORK" && exec "$JAVA_HOME/bin/java" --add-opens java.base/jdk.internal.misc=ALL-UNNAMED -cp "$JAR:$WORK" AuthClusterNode >"$LOG" 2>&1) &
 NODE=$!
 trap 'kill $NODE 2>/dev/null || true' EXIT
 for _ in $(seq 1 120); do grep -q "role change: LEADER" "$LOG" && break; sleep 1; done
