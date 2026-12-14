@@ -20,11 +20,13 @@ if [ -n "${AERGO_AERONMD:-}" ]; then
   LIB="$(cd "$(dirname "$AERGO_AERONMD")/../lib" && pwd)"
   DYLD_LIBRARY_PATH="$LIB" LD_LIBRARY_PATH="$LIB" AERON_DIR="$DIR" \
     AERON_PUBLICATION_LINGER_TIMEOUT=1000000000 \
+    AERON_PUBLICATION_UNBLOCK_TIMEOUT=6000000000 AERON_CLIENT_LIVENESS_TIMEOUT=4000000000 \
     AERON_TERM_BUFFER_SPARSE_FILE=true AERON_FILE_PAGE_SIZE=2097152 \
     "$AERGO_AERONMD" >"$WORK/driver.log" 2>&1 &
 else
   "$JAVA" -cp "$AERGO_AERON_JAR" -Daeron.dir="$DIR" \
     -Daeron.publication.linger.timeout=1000000000 \
+    -Daeron.publication.unblock.timeout=6000000000 -Daeron.client.liveness.timeout=4000000000 \
     -Daeron.term.buffer.sparse.file=true -Daeron.file.page.size=2097152 \
     --add-exports java.base/jdk.internal.misc=ALL-UNNAMED --add-opens java.base/sun.nio.ch=ALL-UNNAMED \
     io.aeron.driver.MediaDriver >"$WORK/driver.log" 2>&1 &

@@ -193,3 +193,148 @@ func TestLiveDriverOneGiBTerms(t *testing.T) {
 		t.Errorf("driver errors: %v", e)
 	}
 }
+
+func liveImages(a *Aeron, sub *Subscription) []*Image {
+	a.conductor.mu.Lock()
+	defer a.conductor.mu.Unlock()
+	return append([]*Image(nil), a.conductor.subscriptions[sub.registrationID].images...)
+}
+
+// A claim that is never committed, the last one in the term (the publisher
+// died, or forgot). The driver unblocks it after its timeout, but only if it
+// can tell how long the claim is: the frame length must be the negative of it.
+// With a zero length the subscriber stays behind the claim for ever.
+func TestLiveDriverUnblocksAbandonedClaim(t *testing.T) {
+	a, _ := liveDriver(t)
+	sub, err := a.AddSubscription("aeron:ipc", 7201)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	pub, err := a.AddPublication("aeron:ipc", 7201)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for !pub.IsConnected() && time.Now().Before(deadline) {
+		pump(a, time.Millisecond)
+	}
+	if _, status, err := pub.TryClaim(100); err != nil || status <= 0 {
+		t.Fatalf("claim: %d, %v", status, err)
+	}
+	// not committed
+
+	deadline = time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		pump(a, 50*time.Millisecond)
+		sub.Poll(func([]byte, *Header) { t.Error("a message was delivered") }, 10)
+		if imgs := liveImages(a, sub); len(imgs) == 1 && imgs[0].subscriberPosition >= 128 {
+			return // stepped over the unblocked claim
+		}
+	}
+	t.Fatal("the driver did not unblock the abandoned claim")
+}
+
+// The reserved value of every frame, fragments included, reaches the
+// subscriber over a real driver.
+func TestLiveDriverReservedValue(t *testing.T) {
+	a, _ := liveDriver(t)
+	sub, err := a.AddSubscription("aeron:ipc", 7202)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	pub, err := a.AddPublication("aeron:ipc", 7202)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for !pub.IsConnected() && time.Now().Before(deadline) {
+		pump(a, time.Millisecond)
+	}
+	n := int64(0)
+	supplier := func([]byte) int64 { n++; return 1000 + n }
+	msg := make([]byte, 5000) // more than one frame (ipc MTU 1408 by default)
+	var res int64
+	for res <= 0 && time.Now().Before(deadline) {
+		pump(a, time.Millisecond)
+		res, err = pub.OfferReserved(msg, supplier)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res <= 0 {
+			n = 0
+		}
+	}
+	if n < 4 {
+		t.Fatalf("supplier called %d times for a 5000 byte message", n)
+	}
+	var got []int64
+	for len(got) < int(n) && time.Now().Before(deadline) {
+		pump(a, time.Millisecond)
+		sub.Poll(func(_ []byte, h *Header) { got = append(got, h.ReservedValue) }, 10)
+	}
+	for i, v := range got {
+		if v != int64(1001+i) {
+			t.Errorf("fragment %d reserved value %d, want %d", i, v, 1001+i)
+		}
+	}
+	if len(got) != int(n) {
+		t.Errorf("got %d fragments, want %d", len(got), n)
+	}
+}
+
+// Two publishers on one stream give a subscription two images. Polling one
+// fragment at a time takes from both, not from the first only.
+func TestLiveDriverPollRoundRobin(t *testing.T) {
+	a, _ := liveDriver(t)
+	sub, err := a.AddSubscription("aeron:ipc", 7203)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	var pubs []*Publication
+	for i := 0; i < 2; i++ {
+		p, err := a.AddExclusivePublication("aeron:ipc", 7203)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		pubs = append(pubs, p)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for (!pubs[0].IsConnected() || !pubs[1].IsConnected() || len(liveImages(a, sub)) < 2) && time.Now().Before(deadline) {
+		pump(a, time.Millisecond)
+	}
+	for _, p := range pubs {
+		for i := 0; i < 5; i++ {
+			if res, err := p.Offer([]byte("x")); err != nil || res <= 0 {
+				t.Fatalf("offer: %d, %v", res, err)
+			}
+		}
+	}
+	bySession := map[int32]int{}
+	for i := 0; i < 4; i++ {
+		for sub.Poll(func(_ []byte, h *Header) { bySession[h.SessionID]++ }, 1) == 0 && time.Now().Before(deadline) {
+			pump(a, time.Millisecond)
+		}
+	}
+	if len(bySession) != 2 || bySession[pubs[0].SessionID()] != 2 || bySession[pubs[1].SessionID()] != 2 {
+		t.Errorf("4 polls of 1 fragment, by session: %v, want 2 from each of the 2", bySession)
+	}
+}
+
+// A publication nobody subscribes to reports NotConnected.
+func TestLiveDriverOfferNotConnected(t *testing.T) {
+	a, _ := liveDriver(t)
+	pub, err := a.AddPublication("aeron:ipc", 7204)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Close()
+	if res, err := pub.Offer([]byte("x")); err != nil || res != NotConnected {
+		t.Errorf("offer with no subscriber: %d, %v; want NotConnected", res, err)
+	}
+}

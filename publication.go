@@ -151,6 +151,44 @@ func (p *Publication) OfferParts(first, second []byte) (int64, error) {
 	return status, nil
 }
 
+// ReservedValueSupplier computes the reserved value of a frame: the 8 bytes of
+// the frame header that an application may use (Java's ReservedValueSupplier).
+// It is called once per frame with that whole frame, header and payload, after
+// the payload is written, so a long message gets one call per fragment. The
+// slice is valid only during the call.
+type ReservedValueSupplier func(frame []byte) int64
+
+// OfferReserved is Offer with a reserved value in every frame (Java's
+// offer(buffer, offset, length, reservedValueSupplier)). A nil supplier gives
+// the same as Offer.
+func (p *Publication) OfferReserved(buf []byte, rv ReservedValueSupplier) (int64, error) {
+	return p.OfferPartsReserved(buf, nil, rv)
+}
+
+// OfferPartsReserved is OfferParts with a reserved value in every frame.
+func (p *Publication) OfferPartsReserved(first, second []byte, rv ReservedValueSupplier) (int64, error) {
+	if rv == nil {
+		return p.OfferParts(first, second)
+	}
+	length := len(first) + len(second)
+	if p.maxPayloadLength > 0 && length > int(p.maxPayloadLength) {
+		return p.offerFragmentedReserved(first, second, rv)
+	}
+
+	term, termOffset, status := p.claim(int32(length))
+	if status <= 0 {
+		return status, nil
+	}
+
+	term.PutBytes(termOffset+DataFrameHeaderLen, first)
+	term.PutBytes(termOffset+DataFrameHeaderLen+int32(len(first)), second)
+	frameLen := DataFrameHeaderLen + int32(length)
+	term.PutInt64(termOffset+FrameReservedValueOff, rv(term.Slice(termOffset, frameLen)))
+	term.PutInt32Ordered(termOffset+FrameLengthOffset, frameLen)
+
+	return status, nil
+}
+
 // offerFragmented sends first+second, which is longer than one frame can
 // carry, as a run of frames. As in Java's TermAppender.appendFragmentedMessage
 // the space for every fragment is claimed in one step, so the fragments are
@@ -159,6 +197,12 @@ func (p *Publication) OfferParts(first, second []byte) (int64, error) {
 // published as soon as it is written: the first carries FlagBeginFrag, the
 // last FlagEndFrag, those between neither.
 func (p *Publication) offerFragmented(first, second []byte) (int64, error) {
+	return p.offerFragmentedReserved(first, second, nil)
+}
+
+// offerFragmentedReserved is offerFragmented with an optional reserved value
+// supplier, called for each fragment.
+func (p *Publication) offerFragmentedReserved(first, second []byte, rv ReservedValueSupplier) (int64, error) {
 	length := len(first) + len(second)
 	if length > int(p.maxMessageLength) {
 		return 0, &MessageTooLongError{Length: length, Max: int(p.maxMessageLength)}
@@ -182,8 +226,11 @@ func (p *Publication) offerFragmented(first, second []byte) (int64, error) {
 			flags |= FlagEndFrag
 		}
 
-		p.putFrameHeader(term, offset, termID, flags)
+		p.putFrameHeader(term, offset, termID, flags, DataFrameHeaderLen+chunk)
 		copyParts(term.Slice(offset+DataFrameHeaderLen, chunk), first, second, int(consumed))
+		if rv != nil {
+			term.PutInt64(offset+FrameReservedValueOff, rv(term.Slice(offset, DataFrameHeaderLen+chunk)))
+		}
 		term.PutInt32Ordered(offset+FrameLengthOffset, DataFrameHeaderLen+chunk)
 
 		offset += align(DataFrameHeaderLen+chunk, FrameAlignment)
@@ -251,7 +298,7 @@ func (p *Publication) claim(length int32) (*AtomicBuffer, int32, int64) {
 	if status <= 0 {
 		return nil, 0, status
 	}
-	p.putFrameHeader(term, termOffset, termID, FlagUnfrag)
+	p.putFrameHeader(term, termOffset, termID, FlagUnfrag, DataFrameHeaderLen+length)
 	return term, termOffset, status
 }
 
@@ -268,10 +315,10 @@ func (p *Publication) claimSpace(alignedLen int32) (*AtomicBuffer, int32, int32,
 	if p.conductor != nil && p.conductor.isTerminated() {
 		return nil, 0, 0, Closed
 	}
-	if !p.logBuffers.IsConnected() {
-		return nil, 0, 0, NotConnected
-	}
-
+	// Not connected is not checked here: as in Java, a publication with room
+	// under its position limit accepts the offer, and NotConnected is what an
+	// offer that reaches the limit reports (backPressureStatus). The driver
+	// lowers the limit to the position when the last subscriber is gone.
 	limit := p.positionLimit()
 	meta := p.logBuffers.Meta()
 	termCount := p.logBuffers.ActiveTermCount()
@@ -320,7 +367,7 @@ func (p *Publication) claimSpace(alignedLen int32) (*AtomicBuffer, int32, int32,
 
 // putFrameHeader writes every data frame header field except the length,
 // which the caller publishes last with an ordered store. The length is left
-// zero (uncommitted).
+// as the negative of frameLen (claimed, not committed).
 //
 // The 32-byte header is written as three aligned 64-bit stores, as Java's
 // HeaderWriter does, not field by field. A subscriber polling for the next
@@ -330,12 +377,17 @@ func (p *Publication) claimSpace(alignedLen int32) (*AtomicBuffer, int32, int32,
 // when the subscriber keeps up. The log is little-endian, so the fields are
 // packed as they lie in memory. The reserved value is left as the driver
 // zeroed it.
-func (p *Publication) putFrameHeader(term *AtomicBuffer, offset, termID int32, flags byte) {
-	// bytes 0..7: frame length (0), version (0), flags, type. This word holds
-	// the frame length a subscriber polls with an atomic load, so it is stored
-	// with release semantics, as Java's HeaderWriter does; a plain store would
-	// be a data race with that load.
-	term.PutInt64Ordered(offset+FrameLengthOffset, int64(flags)<<(8*FrameFlagsOffset)|int64(FrameTypeData)<<(8*FrameTypeOffset))
+func (p *Publication) putFrameHeader(term *AtomicBuffer, offset, termID int32, flags byte, frameLen int32) {
+	// bytes 0..7: frame length, version (0), flags, type. The length is
+	// stored negative: it marks the frame as claimed but not yet written, and
+	// tells the driver how long it is, so that if this publisher stalls or
+	// dies the driver can turn the frame into padding (Java's TermUnblocker
+	// does that for a negative length; a zero one it can only guess at, and not
+	// at all for the last frame in a term). The commit stores the positive
+	// length. This word is polled with an atomic load, so it is stored with
+	// release semantics, as Java's HeaderWriter does; a plain store would be
+	// a data race with that load.
+	term.PutInt64Ordered(offset+FrameLengthOffset, int64(uint32(-frameLen))|int64(flags)<<(8*FrameFlagsOffset)|int64(FrameTypeData)<<(8*FrameTypeOffset))
 	// bytes 8..15: term offset, session ID
 	term.PutInt64(offset+FrameTermOffsetOff, int64(uint32(offset))|int64(uint32(p.sessionID))<<32)
 	// bytes 16..23: stream ID, term ID
@@ -358,6 +410,13 @@ type BufferClaim struct {
 // after Commit or Abort is called.
 func (c BufferClaim) Buffer() []byte {
 	return c.term.Slice(c.offset+DataFrameHeaderLen, c.length)
+}
+
+// SetReservedValue sets the frame's reserved value, which a subscriber reads
+// as Header.ReservedValue (Java's BufferClaim.reservedValue). Call it before
+// Commit.
+func (c BufferClaim) SetReservedValue(v int64) {
+	c.term.PutInt64(c.offset+FrameReservedValueOff, v)
 }
 
 // Commit publishes the claimed frame, making it visible to subscribers.
@@ -411,7 +470,7 @@ func (p *Publication) backPressureStatus(currentPosition int64, alignedFrameLen,
 func (p *Publication) handleEndOfLog(term *AtomicBuffer, termLen, termID, termOffset int32, position int64) int64 {
 	if termOffset < termLen {
 		paddingLen := termLen - termOffset
-		term.PutInt32Ordered(termOffset+FrameLengthOffset, 0) // read atomically by Poll
+		term.PutInt32Ordered(termOffset+FrameLengthOffset, -paddingLen) // claimed, as for any frame; read atomically by Poll
 		term.PutUint8(termOffset+FrameVersionOffset, 0)
 		term.PutUint8(termOffset+FrameFlagsOffset, FlagUnfrag)
 		term.PutInt16(termOffset+FrameTypeOffset, FrameTypePadding)
