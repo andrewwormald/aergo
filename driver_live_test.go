@@ -115,3 +115,23 @@ func TestLiveDriverOtherClientsErrorsNotReported(t *testing.T) {
 		t.Errorf("client a reported client b's error: %v", e)
 	}
 }
+
+// A real driver writes the version the client expects, and its sections fit
+// the file.
+func TestLiveDriverCncHeader(t *testing.T) {
+	dir := os.Getenv("AERGO_DRIVER_DIR")
+	if dir == "" {
+		t.Skip("set AERGO_DRIVER_DIR (see testdata/live/run-driver.sh) to run against a real media driver")
+	}
+	cnc, err := MapCnc(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cnc.Close()
+	if cnc.Metadata().Version != CncVersion {
+		t.Errorf("driver wrote version %#x, client expects %#x", cnc.Metadata().Version, CncVersion)
+	}
+	if cnc.DriverHeartbeat() == 0 {
+		t.Error("no driver heartbeat")
+	}
+}

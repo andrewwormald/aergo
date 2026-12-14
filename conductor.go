@@ -14,6 +14,7 @@ type Conductor struct {
 	cnc              *MappedCnc
 	proxy            *DriverProxy
 	broadcastRecv    *CopyBroadcastReceiver
+	lappedReported   int64 // laps of broadcastRecv already reported
 	clientID         int64
 	driverTimeoutNs  int64
 	keepaliveInterNs int64
@@ -206,7 +207,12 @@ func NewConductor(cfg Context) (*Conductor, error) {
 
 	toDriverRB, err := NewManyToOneRingBuffer(cnc.ToDriverBuffer)
 	if err != nil {
+		cnc.Close()
 		return nil, fmt.Errorf("to-driver ring buffer: %w", err)
+	}
+	if err := CheckBroadcastBufferLength(cnc.ToClientsBuffer.Capacity()); err != nil {
+		cnc.Close()
+		return nil, fmt.Errorf("to-clients broadcast buffer: %w", err)
 	}
 
 	clientID := toDriverRB.NextCorrelationID()
@@ -418,6 +424,12 @@ func (c *Conductor) doWork() int {
 	}
 
 	workCount := c.broadcastRecv.Receive(c.onDriverMessage, 10)
+	if laps := c.broadcastRecv.LappedCount(); laps != c.lappedReported {
+		// The driver overwrote messages this client had not read, so replies
+		// to its commands may be lost: an add that never completes, say.
+		c.lappedReported = laps
+		c.reportErrorAfterWork(ErrBroadcastLapped)
+	}
 
 	// The keepalive interval is hundreds of milliseconds, but a caller that
 	// spins calls doWork millions of times a second, and a clock read costs

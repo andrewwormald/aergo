@@ -201,3 +201,9 @@ type ClientTimeoutError struct{}
 func (e *ClientTimeoutError) Error() string {
 	return "driver timed out this client (keepalives not received by driver); create a new client"
 }
+
+// ErrBroadcastLapped is reported to the error handler when the media driver
+// overwrote broadcast messages before this client read them. Replies to the
+// client's commands may have been lost. Java throws IllegalStateException
+// ("unable to keep up with broadcast").
+var ErrBroadcastLapped = errors.New("unable to keep up with the driver's broadcast: messages were lost")

@@ -1,6 +1,10 @@
 package aergo
 
-import "errors"
+import (
+	"errors"
+	"runtime"
+	"sync/atomic"
+)
 
 // Ring buffer record header layout.
 const (
@@ -24,6 +28,9 @@ const (
 type ManyToOneRingBuffer struct {
 	buffer   *AtomicBuffer
 	capacity int32
+
+	// fenceWord is only written, to order stores (see storeFence).
+	fenceWord atomic.Int32
 }
 
 // NewManyToOneRingBuffer wraps a buffer as an MPSC ring buffer.
@@ -35,8 +42,27 @@ func NewManyToOneRingBuffer(buf *AtomicBuffer) (*ManyToOneRingBuffer, error) {
 	return &ManyToOneRingBuffer{buffer: buf, capacity: capacity}, nil
 }
 
-// Write writes a message to the ring buffer.
+// MaxMsgLength is the longest message Write accepts: capacity / 8, as in Java.
+func (rb *ManyToOneRingBuffer) MaxMsgLength() int32 { return rb.capacity >> 3 }
+
+// storeFence orders the stores before it ahead of the stores after it
+// (Java MemoryAccess.releaseFence). A release store only orders the stores
+// before it, so on arm64 the payload could become visible before the record's
+// negative-length marker. x86 never reorders stores with each other.
+func (rb *ManyToOneRingBuffer) storeFence() {
+	if runtime.GOARCH != "amd64" {
+		rb.fenceWord.Add(0)
+	}
+}
+
+// Write writes a message to the ring buffer. It returns false, and writes
+// nothing, if there is no room, or if the message cannot be sent at all: a
+// type id below 1 (negative is padding, 0 is unwritten space) or a message
+// longer than MaxMsgLength. Java throws IllegalArgumentException for those.
 func (rb *ManyToOneRingBuffer) Write(msgTypeID int32, src []byte) bool {
+	if msgTypeID < 1 || len(src) > int(rb.MaxMsgLength()) {
+		return false
+	}
 	recordLength := int32(RecordHeaderLength + len(src))
 	alignedLength := align(recordLength, RecordAlignment)
 
@@ -48,6 +74,7 @@ func (rb *ManyToOneRingBuffer) Write(msgTypeID int32, src []byte) bool {
 	index := tailPos & (rb.capacity - 1)
 
 	rb.buffer.PutInt32Ordered(index, -recordLength)
+	rb.storeFence()
 	rb.buffer.PutBytes(index+RecordHeaderLength, src)
 	rb.buffer.PutInt32(index+4, msgTypeID)
 	rb.buffer.PutInt32Ordered(index, recordLength)
