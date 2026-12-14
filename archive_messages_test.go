@@ -12,7 +12,8 @@ import (
 // format and not only against themselves.
 var archiveVectors = map[string]string{
 	"FindLastMatchingRecordingRequest": "2000100065000d0001000000000000000200000000000000030000000000000004000000b70000000c000000616c6961733d656772657373",
-	"AuthConnectRequest":               "10003a0065000d00887766554433221114000000000c01001e0000006165726f6e3a7564703f656e64706f696e743d6c6f63616c686f73743a3003000000050607",
+	"AuthConnectRequest":               "10003a0065000d00887766554433221114000000000c01001e0000006165726f6e3a7564703f656e64706f696e743d6c6f63616c686f73743a300300000005060700000000",
+	"AuthConnectRequestClientInfo":     "10003a0065000d00887766554433221114000000000c01001e0000006165726f6e3a7564703f656e64706f696e743d6c6f63616c686f73743a30030000000506070a000000616572676f2d74657374",
 	"ConnectRequest":                   "1000020065000d00887766554433221114000000000c01001e0000006165726f6e3a7564703f656e64706f696e743d6c6f63616c686f73743a30",
 	"CloseSessionRequest":              "0800030065000d000807060504030201",
 	"ChallengeResponse":                "10003c0065000d000b0000000000000016000000000000000400000001020304",
@@ -57,6 +58,11 @@ func TestArchiveRequestsMatchJavaEncoders(t *testing.T) {
 
 	ac := &ArchiveAuthConnectRequest{CorrelationId: 0x1122334455667788, ResponseStreamId: 20, Version: ArchiveProtocolSemanticVersion, ResponseChannel: "aeron:udp?endpoint=localhost:0", EncodedCredentials: []byte{5, 6, 7}}
 	checkEncode(t, "AuthConnectRequest", ac.EncodedLength(), func(b []byte) int { return ac.Encode(b, 0) })
+
+	// Aeron 1.52.2's encoder (schema 13, which adds clientInfo to the message).
+	aci := *ac
+	aci.ClientInfo = "aergo-test"
+	checkEncode(t, "AuthConnectRequestClientInfo", aci.EncodedLength(), func(b []byte) int { return aci.Encode(b, 0) })
 
 	cs := &ArchiveCloseSessionRequest{ControlSessionId: 0x0102030405060708}
 	checkEncode(t, "CloseSessionRequest", cs.EncodedLength(), func(b []byte) int { return cs.Encode(b, 0) })

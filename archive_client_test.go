@@ -284,16 +284,64 @@ func TestConnectArchiveAnswersChallenge(t *testing.T) {
 	}
 }
 
-func TestConnectArchiveChallengeWithoutResponderFails(t *testing.T) {
+// A5c: with no responder the answer to a challenge is empty credentials, as
+// Java's default credentials supplier does. An archive that takes that answer
+// connects.
+func TestConnectArchiveChallengeWithoutResponderAnswersEmpty(t *testing.T) {
 	f := newFakeArchiveAeron()
 	f.pub.onRequest = func(buf []byte) {
-		f.sub.push(encodeArchiveChallenge(ArchiveChallenge{ControlSessionId: 1, CorrelationId: correlationOf(buf), EncodedChallenge: []byte("x")}))
+		switch templateOf(buf) {
+		case TemplateIdArchiveAuthConnectRequest:
+			f.sub.push(encodeArchiveChallenge(ArchiveChallenge{ControlSessionId: 42, CorrelationId: correlationOf(buf), EncodedChallenge: []byte("x")}))
+		case TemplateIdArchiveChallengeResponse:
+			f.sub.push(encodeArchiveControlResponse(ArchiveControlResponse{ControlSessionId: 42, CorrelationId: getInt64(buf, HeaderSize+8), Code: ArchiveControlResponseOK}))
+		}
 	}
-	if _, err := connectArchive(context.Background(), f, archiveTestConfig()); !errors.Is(err, ErrArchiveChallenge) {
-		t.Fatalf("err = %v, want ErrArchiveChallenge", err)
+	a, err := connectArchive(context.Background(), f, archiveTestConfig())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
 	}
+	defer a.Close()
+	reqs := f.pub.requests()
+	if len(reqs) != 2 || templateOf(reqs[1]) != TemplateIdArchiveChallengeResponse {
+		t.Fatalf("want connect then challenge response, got %d requests", len(reqs))
+	}
+	if creds, _, _ := archiveVarBytes(reqs[1], HeaderSize+archiveChallengeResponseBlockLength); len(creds) != 0 {
+		t.Errorf("credentials = %q, want empty", creds)
+	}
+}
+
+// An archive that does not take the empty answer rejects it. The error says it
+// was the unanswered challenge, and the session the archive made is closed.
+func TestConnectArchiveChallengeWithoutResponderRejected(t *testing.T) {
+	f := newFakeArchiveAeron()
+	f.pub.onRequest = func(buf []byte) {
+		switch templateOf(buf) {
+		case TemplateIdArchiveAuthConnectRequest:
+			f.sub.push(encodeArchiveChallenge(ArchiveChallenge{ControlSessionId: 42, CorrelationId: correlationOf(buf), EncodedChallenge: []byte("x")}))
+		case TemplateIdArchiveChallengeResponse:
+			f.sub.push(encodeArchiveControlResponse(ArchiveControlResponse{ControlSessionId: 42, CorrelationId: getInt64(buf, HeaderSize+8),
+				Code: ArchiveControlResponseError, RelevantId: 3, ErrorMessage: "authentication rejected"}))
+		}
+	}
+	_, err := connectArchive(context.Background(), f, archiveTestConfig())
+	var ae *ArchiveError
+	if !errors.Is(err, ErrArchiveChallenge) || !errors.As(err, &ae) || ae.ErrorCode != 3 {
+		t.Fatalf("err = %v, want ErrArchiveChallenge wrapping the archive's error", err)
+	}
+	requireCloseSession(t, f, 42)
 	if !f.pub.closed || !f.sub.closed {
 		t.Errorf("channels left open after a failed connect")
+	}
+}
+
+// requireCloseSession checks the last request was a CloseSession for id.
+func requireCloseSession(t *testing.T, f *fakeArchiveAeron, id int64) {
+	t.Helper()
+	reqs := f.pub.requests()
+	if len(reqs) == 0 || templateOf(reqs[len(reqs)-1]) != TemplateIdArchiveCloseSessionRequest ||
+		getInt64(reqs[len(reqs)-1], HeaderSize) != id {
+		t.Fatalf("the failed connect did not close session %d (requests: %d)", id, len(reqs))
 	}
 }
 
@@ -312,6 +360,7 @@ func TestConnectArchiveReturnsArchiveError(t *testing.T) {
 	if ae.Code != ArchiveControlResponseError || ae.ErrorCode != 7 || ae.Message != "authentication rejected" {
 		t.Errorf("ArchiveError = %+v", ae)
 	}
+	requireCloseSession(t, f, 0) // the response carried session id 0
 	if !f.pub.closed || !f.sub.closed {
 		t.Errorf("channels left open after a failed connect")
 	}

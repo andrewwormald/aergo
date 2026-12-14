@@ -7,12 +7,20 @@ import io.aeron.driver.MediaDriver;
 import io.aeron.driver.ThreadingMode;
 import io.aeron.archive.codecs.SourceLocation;
 
+import io.aeron.security.Authenticator;
+import io.aeron.security.SessionProxy;
+
 import java.io.File;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * An Aeron media driver with an archive that records the given aeron:ipc
  * streams, for the live tests of the catch-up. Prints READY when it is up, and
  * runs until its stdin closes.
+ *
+ * With -Daergo.challenge=true the archive challenges every connect and accepts
+ * only an empty challenge response (what Java's default credentials supplier
+ * sends), so the tests can check the client answers a challenge.
  *
  * args: aeronDir archiveDir controlPort stream...
  */
@@ -35,6 +43,43 @@ public class ArchiveNode
             .replicationChannel("aeron:udp?endpoint=127.0.0.1:0")
             .threadingMode(ArchiveThreadingMode.SHARED)
             .deleteArchiveOnStart(true);
+        if (Boolean.getBoolean("aergo.challenge"))
+        {
+            archiveCtx.authenticatorSupplier(() -> new Authenticator()
+            {
+                private final ConcurrentHashMap<Long, Integer> responseLengths = new ConcurrentHashMap<>();
+
+                public void onConnectRequest(final long sessionId, final byte[] creds, final long nowMs)
+                {
+                }
+
+                public void onChallengeResponse(final long sessionId, final byte[] creds, final long nowMs)
+                {
+                    responseLengths.put(sessionId, creds.length);
+                }
+
+                public void onConnectedSession(final SessionProxy proxy, final long nowMs)
+                {
+                    proxy.challenge(new byte[]{ 1, 2, 3 });
+                }
+
+                public void onChallengedSession(final SessionProxy proxy, final long nowMs)
+                {
+                    final Integer len = responseLengths.get(proxy.sessionId());
+                    if (len != null)
+                    {
+                        if (len == 0)
+                        {
+                            proxy.authenticate(new byte[0]);
+                        }
+                        else
+                        {
+                            proxy.reject();
+                        }
+                    }
+                }
+            });
+        }
 
         try (ArchivingMediaDriver ignored = ArchivingMediaDriver.launch(driverCtx, archiveCtx);
             Aeron aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(aeronDir));

@@ -38,23 +38,32 @@ var (
 	// ErrArchiveClosed is returned for a call on a closed Archive.
 	ErrArchiveClosed = errors.New("aergo: archive client is closed")
 
-	// ErrArchiveChallenge is returned when the archive challenges the client
-	// and ArchiveConfig.ChallengeResponder is not set.
-	ErrArchiveChallenge = errors.New("aergo: archive sent an authentication challenge and no ChallengeResponder is configured")
+	// ErrArchiveChallenge wraps the archive's rejection when it challenged the
+	// client and ArchiveConfig.ChallengeResponder is not set, so the client
+	// answered with empty credentials (as Java's default does) and was refused.
+	ErrArchiveChallenge = errors.New("aergo: archive challenged the client; empty credentials were refused and no ChallengeResponder is configured")
 )
 
 // ArchiveError is an error response from the archive.
 type ArchiveError struct {
 	CorrelationId int64
 	Code          ArchiveControlResponseCode
-	// ErrorCode is the archive's own error code, carried in the response's
-	// RelevantId for Code ERROR.
+	// ErrorCode is the archive's own error code (Java's ArchiveException error
+	// code). The archive carries it in the response's RelevantId only for Code
+	// ERROR; for any other code it is 0.
 	ErrorCode int64
-	Message   string
+	// RelevantId is the response's RelevantId as sent. For Code ERROR it is the
+	// error code; for other codes it is what the code is about, such as the
+	// recording id of RECORDING_UNKNOWN.
+	RelevantId int64
+	Message    string
 }
 
 func (e *ArchiveError) Error() string {
-	return fmt.Sprintf("aergo: archive responded %s (error code %d): %s", e.Code, e.ErrorCode, e.Message)
+	if e.Code == ArchiveControlResponseError {
+		return fmt.Sprintf("aergo: archive responded %s (error code %d): %s", e.Code, e.ErrorCode, e.Message)
+	}
+	return fmt.Sprintf("aergo: archive responded %s (id %d): %s", e.Code, e.RelevantId, e.Message)
 }
 
 // ArchiveConfig configures ConnectArchive.
@@ -77,6 +86,10 @@ type ArchiveConfig struct {
 	// MessageTimeout bounds each request and the connect handshake. It
 	// defaults to 10 seconds.
 	MessageTimeout time.Duration
+
+	// ClientName is sent to the archive as the client info of the connect
+	// request (Java's Context.clientName), which the archive may log. Optional.
+	ClientName string
 
 	// Credentials, when set, are sent with the connect request for an archive
 	// with authentication enabled. The request is always the auth form; with no
@@ -135,8 +148,11 @@ type archiveEndpoints interface {
 // realArchiveAeron wraps *Aeron.
 type realArchiveAeron struct{ *Aeron }
 
+// addRequestPublication adds the control request publication exclusive, as Java's
+// AeronArchive does: it is this session's own, so the archive sees one publication
+// per client, and one client closing its session cannot affect another.
 func (r realArchiveAeron) addRequestPublication(channel string, streamID int32) (archivePublication, error) {
-	return r.Aeron.AddPublication(channel, streamID)
+	return r.Aeron.AddExclusivePublication(channel, streamID)
 }
 
 func (r realArchiveAeron) addReplaySubscription(channel string, streamID int32) (*Subscription, error) {
@@ -229,6 +245,7 @@ func (a *Archive) connect(ctx context.Context) error {
 		Version:            ArchiveProtocolSemanticVersion,
 		ResponseChannel:    a.cfg.ControlResponseChannel,
 		EncodedCredentials: a.cfg.Credentials,
+		ClientInfo:         a.cfg.ClientName,
 	}
 	buf := make([]byte, req.EncodedLength())
 	req.Encode(buf, 0)
@@ -248,6 +265,7 @@ func (a *Archive) connect(ctx context.Context) error {
 // awaitConnectResponse waits for the answer to the connect request, answering
 // any authentication challenges on the way.
 func (a *Archive) awaitConnectResponse(ctx context.Context, correlationId int64) (ArchiveControlResponse, error) {
+	answeredWithDefault := false
 	for {
 		resp, challenge, err := a.awaitMessage(ctx, correlationId, true)
 		if err != nil {
@@ -255,17 +273,29 @@ func (a *Archive) awaitConnectResponse(ctx context.Context, correlationId int64)
 		}
 		if challenge == nil {
 			if resp.Code != ArchiveControlResponseOK {
-				return ArchiveControlResponse{}, archiveErrorFor(resp)
+				// The archive made a session to answer with. Close it, as Java
+				// does, so it does not wait out its timeout.
+				a.sendCloseSession(resp.ControlSessionId)
+				aerr := archiveErrorFor(resp)
+				if answeredWithDefault {
+					return ArchiveControlResponse{}, fmt.Errorf("%w: %w", ErrArchiveChallenge, aerr)
+				}
+				return ArchiveControlResponse{}, aerr
 			}
 			return resp, nil
 		}
 
+		// With no responder the answer is empty credentials, as Java's default
+		// (NullCredentialsSupplier) does. An archive that challenges and takes
+		// that answer connects; one that does not, rejects it.
+		var credentials []byte
 		if a.cfg.ChallengeResponder == nil {
-			return ArchiveControlResponse{}, ErrArchiveChallenge
-		}
-		credentials, err := a.cfg.ChallengeResponder(challenge.EncodedChallenge)
-		if err != nil {
-			return ArchiveControlResponse{}, fmt.Errorf("aergo: archive challenge responder: %w", err)
+			answeredWithDefault = true
+		} else {
+			var err error
+			if credentials, err = a.cfg.ChallengeResponder(challenge.EncodedChallenge); err != nil {
+				return ArchiveControlResponse{}, fmt.Errorf("aergo: archive challenge responder: %w", err)
+			}
 		}
 		correlationId = a.ac.NextCorrelationId()
 		reply := &ArchiveChallengeResponse{
@@ -282,12 +312,36 @@ func (a *Archive) awaitConnectResponse(ctx context.Context, correlationId int64)
 }
 
 func archiveErrorFor(resp ArchiveControlResponse) *ArchiveError {
-	return &ArchiveError{
+	e := &ArchiveError{
 		CorrelationId: resp.CorrelationId,
 		Code:          resp.Code,
-		ErrorCode:     resp.RelevantId,
+		RelevantId:    resp.RelevantId,
 		Message:       resp.ErrorMessage,
 	}
+	if resp.Code == ArchiveControlResponseError {
+		e.ErrorCode = resp.RelevantId
+	}
+	return e
+}
+
+// sendCloseSession asks the archive to end a session, once, without waiting.
+func (a *Archive) sendCloseSession(controlSessionId int64) {
+	req := &ArchiveCloseSessionRequest{ControlSessionId: controlSessionId}
+	buf := make([]byte, req.EncodedLength())
+	req.Encode(buf, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, _ = a.pub.OfferWithBackoff(ctx, buf, time.Second)
+}
+
+// ctxError is what a call returns when its context ends: context.Canceled if
+// the caller cancelled, ErrArchiveTimeout otherwise (the message timeout, or a
+// deadline of the caller's).
+func ctxError(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
+	return ErrArchiveTimeout
 }
 
 // awaitPublicationConnected waits for the control request publication to
@@ -297,6 +351,9 @@ func (a *Archive) awaitPublicationConnected(ctx context.Context) error {
 		a.ac.DoWork()
 		select {
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return ctx.Err()
+			}
 			return ErrArchiveNotConnected
 		case <-time.After(time.Millisecond):
 		}
@@ -334,7 +391,7 @@ func (a *Archive) awaitMessage(ctx context.Context, correlationId int64, allowCh
 		if a.sub.Poll(handler, archiveResponseFragmentLimit) == 0 {
 			select {
 			case <-ctx.Done():
-				return ArchiveControlResponse{}, nil, ErrArchiveTimeout
+				return ArchiveControlResponse{}, nil, ctxError(ctx)
 			case <-time.After(50 * time.Microsecond):
 			}
 		}
@@ -346,7 +403,7 @@ func (a *Archive) awaitMessage(ctx context.Context, correlationId int64, allowCh
 			return ArchiveControlResponse{}, &challenge, nil
 		}
 		if ctx.Err() != nil {
-			return ArchiveControlResponse{}, nil, ErrArchiveTimeout
+			return ArchiveControlResponse{}, nil, ctxError(ctx)
 		}
 	}
 }
@@ -423,14 +480,43 @@ func (a *Archive) Close() error {
 	a.closed = true
 
 	// Best effort: the session expires on its own if the archive is gone.
-	req := &ArchiveCloseSessionRequest{ControlSessionId: a.controlSessionId}
-	buf := make([]byte, req.EncodedLength())
-	req.Encode(buf, 0)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_, _ = a.pub.OfferWithBackoff(ctx, buf, time.Second)
+	a.sendCloseSession(a.controlSessionId)
 
 	a.pub.Close()
 	a.sub.Close()
 	return nil
+}
+
+// PollForErrorResponse polls the control response stream once for an error
+// response for this session that no call is waiting for, and returns it as an
+// *ArchiveError (Java's pollForErrorResponse). Responses to calls are consumed
+// by the calls; this finds the ones the archive sends on its own, such as when
+// it ends the session. It returns nil when there is none. Call it from time to
+// time if the session may outlive a long idle.
+func (a *Archive) PollForErrorResponse() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return ErrArchiveClosed
+	}
+	a.ac.DoWork()
+	var found error
+	a.sub.Poll(func(buf []byte, _ *Header) {
+		if found != nil || len(buf) < HeaderSize {
+			return
+		}
+		var h MessageHeader
+		h.Decode(buf, 0)
+		if h.SchemaId != ArchiveSchemaId || h.TemplateId != TemplateIdArchiveControlResponse {
+			return
+		}
+		var resp ArchiveControlResponse
+		if _, err := resp.Decode(buf, HeaderSize, int(h.BlockLength)); err != nil {
+			return
+		}
+		if resp.Code == ArchiveControlResponseError && a.forThisSession(resp.ControlSessionId) {
+			found = archiveErrorFor(resp)
+		}
+	}, archiveResponseFragmentLimit)
+	return found
 }

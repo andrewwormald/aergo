@@ -197,7 +197,7 @@ func (m *ArchiveConnectRequest) Encode(buf []byte, offset int) int {
 // ArchiveAuthConnectRequest (Template 58)
 //
 // Fixed fields (16 bytes) as ArchiveConnectRequest; then ResponseChannel (var
-// string) and EncodedCredentials (var bytes).
+// string), EncodedCredentials (var bytes) and ClientInfo (var string).
 // ---------------------------------------------------------------------------
 
 // ArchiveAuthConnectRequest opens a control session and carries credentials,
@@ -208,10 +208,13 @@ type ArchiveAuthConnectRequest struct {
 	Version            int32
 	ResponseChannel    string
 	EncodedCredentials []byte
+	// ClientInfo is the client's name, for the archive's log. It is part of
+	// the message since schema version 12, and the message declares version 13.
+	ClientInfo string
 }
 
 func (m *ArchiveAuthConnectRequest) EncodedLength() int {
-	return HeaderSize + archiveConnectRequestBlockLength + 4 + len(m.ResponseChannel) + 4 + len(m.EncodedCredentials)
+	return HeaderSize + archiveConnectRequestBlockLength + 4 + len(m.ResponseChannel) + 4 + len(m.EncodedCredentials) + 4 + len(m.ClientInfo)
 }
 
 func (m *ArchiveAuthConnectRequest) Encode(buf []byte, offset int) int {
@@ -223,6 +226,7 @@ func (m *ArchiveAuthConnectRequest) Encode(buf []byte, offset int) int {
 	varOffset := base + archiveConnectRequestBlockLength
 	varN := putVarString(buf, varOffset, m.ResponseChannel)
 	varN += putVarBytes(buf, varOffset+varN, m.EncodedCredentials)
+	varN += putVarString(buf, varOffset+varN, m.ClientInfo)
 	return n + archiveConnectRequestBlockLength + varN
 }
 
