@@ -206,7 +206,7 @@ Example: the member endpoints list in a REDIRECT’s SessionEvent.detail and in 
 
 ### 3.4 Where these appear in the overview diagram
 
-Each node has a Clustered Service, a Consensus Module, an Archive and a media driver (`cnc.dat`). IPC buffers: `cons-module` (stream 105) and `service` (stream 104) between CM and service; `control-request`/`control-response` between CM and Archive. UDP: `consensusA-B` pubs/subs (108, full mesh), one `log` MDC publication on the leader and a `log` subscription on each follower (100), `ingressA/B` and `egressA/B` per client (101/102). Followers temporarily create an ingress and an egress buffer to send a REDIRECT, then tear them down. Media driver agents: Conductor, Receiver, Sender. [site: messages/ingress, detailed-overview]
+Each node has a Clustered Service, a Consensus Module, an Archive and a media driver (`cnc.dat`). IPC buffers: `cons-module` (stream 105) and `service` (stream 104) between CM and service; `control-request`/`control-response` between CM and Archive. UDP: `consensusA-B` pubs/subs (108, full mesh), one `log` MDC publication on the leader and a `log` subscription on each follower (100), client ingress publications and node-level ingress subscriptions (101), with egress publications for client responses (102). A follower receiving SessionConnectRequest creates a temporary response publication to send REDIRECT and closes it afterward. Media driver agents: Conductor, Receiver, Sender. [site: messages/ingress, detailed-overview]
 
 ---
 
@@ -233,7 +233,7 @@ Handlers are Java classes at 1.47.0 (`io.aeron.cluster`). "Tool" = ClusterTool /
 | 54 / 55 | AppendPosition / CommitPosition | 108 | follower -> leader / leader -> followers | stored against member, commit calc / follower sets `commit-pos` counter |
 | 56 / 57 | CatchupPosition / StopCatchup | 108 | follower -> leader / leader -> follower | leader asks Archive to replay / follower removes catchup destination |
 | 75 / 76 | TerminationPosition / TerminationAck | 108 | leader -> followers / follower -> leader | sets `terminationPosition` / leader counts acks |
-| 77 / 78 | BackupQuery / BackupResponse | 108 (response on `responseStreamId`) | `ClusterBackupAgent` -> random CM / CM -> backup agent | `onBackupQuery()` / `ClusterBackupAgent` |
+| 77 / 78 | BackupQuery / BackupResponse | 108 (response on `responseStreamId`) | `ClusterBackupAgent` -> one CM from its shuffled endpoint list / CM -> backup agent | `onBackupQuery()` / `ClusterBackupAgent` |
 | 79 / 80 | HeartbeatRequest / HeartbeatResponse | 108 | Standby -> CM / CM -> Standby | `onHeartbeatRequest()` (CM); no OSS receiver of the response |
 | 81 | StandbySnapshot | 108 | Standby tooling -> CM | `onStandbySnapshot()`, appends to the recording log (needs `aeron.cluster.accept.standby.snapshots`) |
 | 30-33 | CloseSession, ScheduleTimer, CancelTimer, ServiceAck | 105 | Clustered Service -> CM | `onServiceCloseSession()`, `onScheduleTimer()`, `onCancelTimer()`, `onServiceAck()` |
@@ -245,7 +245,7 @@ Handlers are Java classes at 1.47.0 (`io.aeron.cluster`). "Tool" = ClusterTool /
 
 ## 5. Ingress messages (stream 101, client -> Consensus Module)
 
-**What this is.** Clients use the `AeronCluster` API object ([AeronCluster.java](https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/client/AeronCluster.java)) to send Ingress messages and handle some Egress responses. Ingress goes to a Consensus Module. All ingress must go to the **leader**, except the first message `SessionConnectRequest`, which can go to *any* member: followers reply with a `SessionEvent` REDIRECT (this is how clients discover the leader). A follower may also forward ChallengeResponse over consensus. The 1.47.0 consensus handler matches it against pending backup sessions. When a client connects to a follower, the follower creates a response publication to send the redirect and closes that publication after the response. All are received by the CM's `IngressAdapter`. [src: messages/ingress]
+**What this is.** Clients use the `AeronCluster` API object ([AeronCluster.java](https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/client/AeronCluster.java)) to send Ingress messages and handle some Egress responses. Ingress goes to a Consensus Module. All ingress must go to the **leader**, except the first message `SessionConnectRequest`, which can go to *any* member: followers reply with a `SessionEvent` REDIRECT (this is how clients discover the leader). A follower can forward an ingress ChallengeResponse over consensus. In 1.47.0 the consensus handler looks up pending backup sessions; ordinary client authentication completes over ingress to the leader. When a client connects to a follower, the follower creates a response publication to send the redirect and closes that publication after the response. All are received by the CM's `IngressAdapter`. [src: messages/ingress]
 
 Authentication: if configured, credentials in `SessionConnectRequest` are authenticated; the CM may return a `Challenge` (Egress), answered by the client with `ChallengeResponse`. A successful connect returns an OK `SessionEvent` carrying `clusterSessionId`, which `AeronCluster` automatically includes in every subsequent Ingress message.
 
@@ -263,7 +263,7 @@ Envelope for application messages. The CM does not read the payload; it just app
 |---|---|---|---|---|
 | 0 | 8 | `leadershipTermId` | long | the leadership term the client thinks is current (from `SessionEvent` on connect, or `NewLeaderEvent` after an election). **If it does not match the CM's current leadership term, the message is dropped.** |
 | 8 | 8 | `clusterSessionId` | long | identifies the session |
-| 16 | 8 | `timestamp` | long | **not set by client on Ingress** (epoch time in cluster time units). Set by the CM from the cluster clock (time the Ingress message was received) when it appends to the Log. |
+| 16 | 8 | `timestamp` | long | **not set by client on Ingress** (cluster clock units). Set by the CM from the cluster clock (time the Ingress message was received) when it appends to the Log. |
 
 Fixed block length 24. Application payload follows the 32-byte (8 header + 24) prefix.
 
@@ -378,7 +378,7 @@ Same struct as Ingress but in the opposite direction: an application-level respo
 |---|---|---|
 | `leadershipTermId` | long | current leadership term |
 | `clusterSessionId` | long | identifies the session |
-| `timestamp` | long | timestamp of the current Log message (epoch time in cluster time units) |
+| `timestamp` | long | timestamp of the current Log message (cluster clock units) |
 
 Received in `AeronCluster` when the app calls [`pollEgress()`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/client/AeronCluster.java#L543); it hands the message to the [`EgressListener`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/client/AeronCluster.java#L736) (the interface the client implements). Logged: `Sending SessionMessageHeader on stream 102, channel aeron:udp?endpoint=localhost:62880`, `payload: leadershipTermId=0|clusterSessionId=2|timestamp=1737306780493`, sent from `ClusteredServiceAgent.offer` [src: deep-dives].
 
@@ -580,11 +580,11 @@ Fields, with usage when sent in response to a CanvassPosition (see "Replication 
 | `termBaseLogPosition` | long | the current term's start position |
 | `logPosition` | long | the current log position (log publisher position) |
 | `leaderRecordingId` | long | the current log recordingId on the leader (`-1` before the recording exists) |
-| `timestamp` | long | current time on the leader (epoch time in cluster time units) |
+| `timestamp` | long | current time on the leader (cluster clock units) |
 | `leaderMemberId` | int | leader's id |
 | `logSessionId` | int | Aeron sessionId of the log Publication |
 | `appVersion` | int | Configured application semantic version (default 0.0.1). |
-| `isStartup` | boolean | **FALSE when sent in reply to a CanvassPosition** (and in LEADER_LOG_REPLICATION); TRUE in LEADER_REPLAY/LEADER_READY in the examples |
+| `isStartup` | boolean | Leader’s node-startup flag, copied from `isNodeStartup` when leader replay begins. It can be true in a directed election response. The flag starts false during leader log replication, and steady-state Consensus Module replies use false. |
 
 **When not sent in response to a CanvassPosition, the first 4 fields refer to the leadership term that is about to start.**
 
@@ -733,7 +733,7 @@ Sent by a follower to the leader to acknowledge that it (and its Clustered Servi
 | `logPosition` | long | current Log position on the follower |
 | `memberId` | int | follower's id |
 
-Leader terminates once **all** followers have terminated/acked.
+After its own services terminate, the leader can finish when all followers acknowledge the termination position or the termination deadline expires. [official: ClusterTermination.java:38–56 @1.47.0]
 
 ### 7.11 BackupQuery  (from ClusterBackupAgent)
 
@@ -743,13 +743,13 @@ Leader terminates once **all** followers have terminated/acked.
 |---|---|---:|---|---|
 | 77 | `BackupQuery` | 16 | `0:correlationId` int64, `8:responseStreamId` int32, `12:version` version_t (v2+) optional | `responseChannel` ASCII; `encodedCredentials` bytes |
 
-Sent by [`ClusterBackupAgent`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterBackupAgent.java#L411) to **one CM chosen at random** to query snapshot information.
+The [ClusterBackupAgent](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterBackupAgent.java#L676) sends it to one CM to query backup metadata. The agent shuffles its endpoint list, then cycles through it on timeout. [official: PublicationGroup.java:53–110 @1.47.0]
 
 | Field | Type | Meaning |
 |---|---|---|
 | `correlationId` | long | returned in the response |
 | `responseStreamId` | int | to connect back to ClusterBackupAgent for the response (here the Consensus streamId **108**) |
-| `version` | int | consensus module version |
+| `version` | int | Client protocol semantic version 0.3.0 (encoded 768) in 1.47.0. |
 | `responseChannel` | String | to connect back to ClusterBackupAgent |
 | `encodedCredentials` | byte[] | set if authentication is enabled, to authenticate ClusterBackupAgent |
 
@@ -854,7 +854,7 @@ Key behaviours:
 - The Log Publication is an **MDC (multi-destination-cast)** channel: the Sender sends to multiple recipients (the followers); there is **not** a separate Publication per follower.
 - The Log on each member is also recorded by the Archive into the **Log Recording**.
 
-Log messages: SessionMessageHeader, SessionOpenEvent, SessionCloseEvent, TimerEvent, ClusterActionRequest, NewLeadershipTermEvent. Every one except ClusterActionRequest carries `leadershipTermId` first and a `timestamp` from the cluster clock.
+Log messages: SessionMessageHeader, SessionOpenEvent, SessionCloseEvent, TimerEvent, ClusterActionRequest, NewLeadershipTermEvent. Each of these templates starts with `leadershipTermId` and includes a timestamp in cluster clock units.
 
 ### 8.1 SessionMessageHeader (Log) - template id 1
 
@@ -870,7 +870,7 @@ Same struct as Ingress, copied onto the Log. The leader CM's `IngressAdapter` po
 |---|---|---|
 | `leadershipTermId` | long | current leadership term |
 | `clusterSessionId` | long | identifies the session |
-| `timestamp` | long | set from the cluster clock (epoch time in cluster time units) |
+| `timestamp` | long | set from the cluster clock (cluster clock units) |
 
 Follower CMs: `LogAdapter` -> [`onReplaySessionMessage()`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1441) - updates the client session’s last activity timestamp, or sweeps the service’s pending messages when the session id is synthetic. Services: `BoundedLogAdapter` -> [`onSessionMessage()`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L460) -> delivered to the ClusteredService, only up to the bound (commit-pos). Logged: `Sending SessionMessageHeader on stream 100 ...` from `LogPublisher.appendMessage` via `onIngressMessage` [src: deep-dives].
 
@@ -962,7 +962,7 @@ The Counter can also hold **`INACTIVE`** (not accepting new actions) and **`NEUT
 | `action` | ClusterAction | Wire enum SUSPEND 0, RESUME 1, SNAPSHOT 2. |
 | `flags` | int32 | Optional since v11, 0 default or 1 for a standby snapshot. |
 
-Followers: [`onReplayClusterAction()`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1526) sets the CM state to **SUSPENDED, ACTIVE or SNAPSHOT** to match the leader. Services: [`onServiceAction()`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L546) -> [`executeAction()`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L1013); if SNAPSHOT it takes a snapshot then sends a `ServiceAck` to the CM confirming the snapshot at `logPosition`.
+On replay, [the follower CM](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1526) applies SUSPEND or RESUME, and enters SNAPSHOT for the default snapshot flags. [The service](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/service/ClusteredServiceAgent.java#L1013) takes a snapshot and sends ServiceAck for the default flags or when the flags match an enabled standby snapshot flag.
 
 ### 8.6 NewLeadershipTermEvent  (DEPTH TARGET)
 
@@ -1017,7 +1017,7 @@ Sent when the service calls [`Cluster.scheduleTimer()`](https://github.com/aeron
 | Field | Type | Meaning |
 |---|---|---|
 | `correlationId` | long | timer id |
-| `deadline` | long | epoch time in cluster time units |
+| `deadline` | long | Absolute deadline in the configured cluster clock units. |
 
 Handling: `ConsensusModuleAdapter` -> [`ConsensusModuleAgent.onScheduleTimer()`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1395) adds it to the `TimerService` - on **all** members, so TimerServices converge; momentary differences on followers don't matter because **only the leader acts on timers**. The leader polls its TimerService in consensus work; when a timer elapses, [`onTimerEvent()`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L843) appends a **TimerEvent** to the Log (replicated like Ingress messages; section 8.4).
 
@@ -1177,14 +1177,14 @@ Receiver: [`onRequestServiceAck()`](https://github.com/aeron-io/aeron/blob/1.47.
 |---|---|---:|---|---|
 | 41 | `ClusterMembersResponse` | 12 | `0:correlationId` int64, `8:leaderMemberId` int32 | `activeMembers` ASCII; `passiveFollowers` ASCII |
 
-Response to `ClusterMembersQuery` (extended=false). ClusterTool is the recipient; ignored by the Clustered Service. The query is used by a few ClusterTool commands such as `snapshot` and `list-members`.
+Response to `ClusterMembersQuery` (extended=false). ClusterTool is the recipient; ignored by the Clustered Service. `list-members` uses the membership query. `snapshot` toggles the cluster control counter.
 
 | Field | Type |
 |---|---|
 | `correlationId` | long |
 | `leaderMemberId` | int |
 | `activeMembers` | String |
-| `passiveFollowers` | String |
+| `passiveFollowers` | String (empty in open-source Java 1.47.0) |
 
 Sent by `onClusterMembersQuery()`; received by [`ClusterControlAdapter`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterControlAdapter.java#L82) (part of ClusterTool).
 
@@ -1201,11 +1201,11 @@ Same, larger payload; returned if the query has `extended=true`.
 | Field | Type | Meaning |
 |---|---|---|
 | `correlationId` | long | |
-| `currentTimeNs` | long | epoch time in cluster time units |
+| `currentTimeNs` | long | Epoch time in nanoseconds, independent of the configured cluster clock unit. |
 | `leaderMemberId` | int | |
 | `memberId` | int | the member answering |
-| `activeMembers[]` (group) | | members **with voting rights**; each: `leadershipTermId` long, `logPosition` long, `timeOfLastAppendNs` long (cluster time units), `memberId` int, `ingressEndpoint` String, `consensusEndpoint` String, `logEndpoint` String, `catchupEndpoint` String, `archiveEndpoint` String |
-| `passiveMembers[]` (group) | | members **without voting rights** that could become active; same entry fields |
+| `activeMembers[]` (group) | | members **with voting rights**; each: `leadershipTermId` long, `logPosition` long, `timeOfLastAppendNs` long (append time in nanoseconds; initial value −1), `memberId` int, `ingressEndpoint` String, `consensusEndpoint` String, `logEndpoint` String, `catchupEndpoint` String, `archiveEndpoint` String |
+| `passiveMembers[]` (group) | | Empty in open-source Java 1.47.0. The schema retains the group and its entry fields. |
 
 Received by [`ClusterControlAdapter`](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterControlAdapter.java#L96). Logged on stream 104: `correlationId=80|currentTimeNs=1737306780021000000|leaderMemberId=1|memberId=0|activeMembers=[(leadershipTermId=-1|logPosition=0|timeOfLastAppendNs=-1|memberId=0|ingressEndpoint='localhost:9002'|consensusEndpoint='localhost:9003'|logEndpoint='localhost:9004'|catchupEndpoint='localhost:9005'|archiveEndpoint='localhost:9001'),(... member 1 ... 9102..9101),(... member 2 ... 9202..9201)]|passiveMembers=[]` [src: deep-dives]. (Note the endpoint order in the message - ingress, consensus, log, catchup, archive - differs from the `cluster.members` string order only in that archive is last in both.)
 
@@ -1250,7 +1250,7 @@ Dynamic join was deprecated in Aeron 1.41.0 and the remaining Java APIs removed 
 6. Close: client `SessionCloseRequest` (`SessionCloseEvent{CLIENT_ACTION}`), or service `CloseSession` (105) (`SessionCloseEvent{SERVICE_ACTION}`, `SessionEvent{CLOSED}`).
 
 ### 12.2 Election and recovery message order
-`CanvassPosition` (all, repeated) -> `RequestVote` -> `Vote` -> winner: `NewLeadershipTerm` every 200 ms (LEADER_LOG_REPLICATION/REPLAY/READY) + `JoinLog` to its service + `ServiceAck` -> `NewLeadershipTermEvent` appended to Log (LEADER_READY) -> followers `AppendPosition` -> leader `CommitPosition`; clients get `NewLeaderEvent` (egress). Late joiner: `CanvassPosition` -> reply `NewLeadershipTerm` (isStartup=FALSE) -> replication by Archive; in-term lag: `CatchupPosition` -> leader Archive replay to catchup endpoint -> `AppendPosition(flags=1)` -> `StopCatchup`.
+During an election, members exchange `CanvassPosition`, then a candidate sends `RequestVote` and receives `Vote` responses. The winner announces `NewLeadershipTerm` on the heartbeat cadence (200 ms by default) while replicating/replaying its log and waiting in `LEADER_READY`. The leader coordinates `JoinLog` and `ServiceAck` with its services. Follower `AppendPosition` reports help the leader pass the `LEADER_READY` position check before it appends `NewLeadershipTermEvent`. Progress and `CommitPosition` messages continue during the term. Clients receive `NewLeaderEvent` on egress. A member joining a steady-state term can learn the term from the reply to `CanvassPosition` (isStartup=FALSE) and use Archive replication. In-term lag can trigger `CatchupPosition`, a leader Archive replay, `AppendPosition(flags=1)` and `StopCatchup`.
 
 ### 12.3 Commit position
 Followers send AppendPosition on progress or at the 200 ms default heartbeat interval. The leader publishes its commit bound on progress or at its own heartbeat interval. A follower advances its commit counter to the local log adapter position after applying entries within both the notified and recorded bounds. Services poll through the counter.
@@ -1259,7 +1259,7 @@ Followers send AppendPosition on progress or at the 200 ms default heartbeat int
 `AdminRequest(SNAPSHOT)` (ingress) or ClusterTool toggle=SNAPSHOT -> leader appends `ClusterActionRequest(SNAPSHOT)` (logPosition = snapshot position) -> followers set state SNAPSHOT; each service snapshots and sends `ServiceAck` (105); CM snapshots after the service acks. The client receives AdminResponse for request acceptance separately from snapshot completion.
 
 ### 12.5 Orderly shutdown
-ClusterTool toggle SHUTDOWN/ABORT -> leader sends Consensus `TerminationPosition` to followers and `ServiceTerminationPosition` (104) to own service -> service `onTerminate()` + `ServiceAck` -> followers likewise then `TerminationAck` -> leader terminates when all followers acked. (SHUTDOWN also snapshots; ABORT does not.)
+ClusterTool sets SHUTDOWN or ABORT. SHUTDOWN also snapshots. The leader sends `TerminationPosition` to followers and `ServiceTerminationPosition` to its services. Services invoke `onTerminate()` and send `ServiceAck`. Followers report their progress with `TerminationAck`. The leader waits for its own services and then finishes once all followers acknowledge the termination position or the termination deadline expires.
 
 ### 12.6 Timers
 `ScheduleTimer` (105) on every member -> TimerService; leader fires -> `TimerEvent` (Log) -> all services' `onTimerEvent`; followers cancel the timer on `onReplayTimerEvent`.
@@ -1283,17 +1283,17 @@ ClusterTool toggle SHUTDOWN/ABORT -> leader sends Consensus `TerminationPosition
 
 ## 14. Aergo codec comparison
 
-The Go client on PR #49 was inspected statically against schema 111 at 1.47.0.
+The Go client on PR #49 was compared with Aeron 1.47.0 schema 111 and the Java-generated encoders.
 
 | Item | Official encoding | Aergo observation |
 |---|---|---|
-| Message header | v12 | SchemaVersion is 8. An older acting version may legitimately use a shorter block. Check each message against the version it advertises. |
-| SessionCloseRequest | term at 0, session at 8 | Encoder writes session at 0, term at 8. |
-| NewLeaderEvent | term at 0, session at 8, member at 16 | Decoder reads session at 0, term at 8. |
-| Challenge | correlation at 0, session at 8, encodedChallenge at 16 | Go defines a different field order and a version-specific leadership term slot. |
-| SessionEvent | version i32 at 32 since v6, fixed block 36 | Go encoding uses a 32-byte fixed block. The decoder can locate detail using the header's block length. |
+| Message header | v12 in Aeron 1.47.0 | Aergo advertises v8. Evaluate each frame against its declared acting version and the fields required at that version. |
+| SessionCloseRequest | term at 0, session at 8 | The Go encoder writes session at 0 and term at 8. The Java ingress handler checks for the current term and an open session using the official order. |
+| NewLeaderEvent | term at 0, session at 8, member at 16 | The Go decoder swaps term and session. The client role-change path stores the decoded term, so it stores the session ID for a Java event. |
+| Challenge | correlation at 0, session at 8, length-prefixed challenge after the 16-byte block | The Go decoder requires 24 fixed bytes and rejects the Java frame. Its expected layout swaps correlation and session and adds a leadership term field absent from the schema. |
+| SessionEvent | version i32 at 32 since v6, fixed block 36 | The Go encoder advertises v8 and emits a 32-byte block without the version field. The Go decoder uses the acting block length to locate the detail text. |
 
-These are source-level findings in `cluster_messages.go` and the tagged XML. Their behavior with a live Java cluster remains unverified.
+An offline check used Aeron 1.47.0 Java-generated frames to reproduce the Challenge rejection and the NewLeaderEvent term/session swap. The SessionCloseRequest and SessionEvent encoder findings come from comparing `cluster_messages.go` with the tagged schema. Live-cluster behavior remains unverified.
 
 ## Expert FAQ
 
@@ -1301,7 +1301,7 @@ These are source-level findings in `cluster_messages.go` and the tagged XML. The
 2. **Are 102/101 hard-coded?** Ingress 101 is what the client publishes to; egress streamId is whatever the client puts in `SessionConnectRequest.responseStreamId` (logged 102) - the cluster connects back to that channel+stream. Log streamId is passed in `JoinLog.logStreamId`.
 3. **What is the SBE header layout?** 8 bytes: blockLength u16 at 0, templateId u16 at 2, schemaId u16 at 4, version u16 at 6. All are little-endian.
 4. **What is the cluster schema id and version?** Schema 111, version 12 at Aeron 1.47.0. Client-facing templates occupy ids 1–8, 26 and 27. See sections 5–11 for every template.
-5. **Does a follower accept SessionConnectRequest?** It can respond with REDIRECT and the ingress endpoint list. It can also forward ChallengeResponse to the leader.
+5. **Does a follower accept SessionConnectRequest?** It can respond with REDIRECT and the ingress endpoint list. It can also forward ChallengeResponse over consensus, where 1.47.0 matches pending backup sessions. Ordinary client authentication completes on leader ingress.
 6. **What happens if the client's `leadershipTermId` is stale?** The CM drops the `SessionMessageHeader`.
 7. **Who sets `SessionMessageHeader.timestamp`?** Client leaves it unset on Ingress; the CM sets it from the cluster clock when appending to the Log; `ClusteredServiceAgent` sets Egress responses' timestamp to the timestamp of the Log message being processed.
 8. **Why do followers not send duplicate egress responses?** `ClusteredServiceAgent` checks leadership; on followers the `offer()/tryClaim()` is faked as successful.
@@ -1310,7 +1310,7 @@ These are source-level findings in `cluster_messages.go` and the tagged XML. The
 11. **What are the EventCodes?** OK 0, ERROR 1, REDIRECT 2, AUTHENTICATION_REJECTED 3, CLOSED 4.
 12. **What are the Log message types?** SessionMessageHeader, SessionOpenEvent, SessionCloseEvent, TimerEvent, ClusterActionRequest, NewLeadershipTermEvent.
 13. **Difference between NewLeadershipTerm and NewLeadershipTermEvent?** `NewLeadershipTerm` is a Consensus message (stream 108) sent repeatedly (every 200 ms in LEADER_LOG_REPLICATION/REPLAY/READY) or as a reply to Canvass/RequestVote; `NewLeadershipTermEvent` is a single Log record (stream 100) appended in LEADER_READY as the permanent record replayed with the Log. It also carries `timeUnit` and `appVersion`.
-14. **What does `isStartup` mean in NewLeadershipTerm?** FALSE in LEADER_LOG_REPLICATION and when replying to a CanvassPosition; TRUE in LEADER_REPLAY and LEADER_READY in the logged example (follower is starting up / replaying).
+14. **What does `isStartup` mean in NewLeadershipTerm?** The election leader copies its own node-startup flag at leader replay and can include it in directed election replies. Steady-state Consensus Module replies use false.
 15. **What are the first 4 fields of NewLeadershipTerm?** `logLeadershipTermId` (echoed from Canvass), `nextLeadershipTermId`, `nextTermBaseLogPosition`, `nextLogPosition`: they describe the term after `logLeadershipTermId`; when not replying to a Canvass they refer to the term about to start.
 16. **Why is `leaderRecordingId=-1` in the first NewLeadershipTerm?** The leader's Log Recording does not exist yet at LEADER_LOG_REPLICATION of the very first term; it is 0 by LEADER_READY.
 17. **How is the commit position computed?** The leader bounds the quorum position by its own recorded append position and periodically publishes CommitPosition. Followers update their local counter as they consume through the notified position.
@@ -1323,7 +1323,7 @@ These are source-level findings in `cluster_messages.go` and the tagged XML. The
 24. **Is Vote handled outside an Election?** Ignored.
 25. **What is protocolVersion=65536 in CanvassPosition/RequestVote?** The hard-coded consensus-module version; 0x010000 (DERIVED: major 1, minor 0, patch 0).
 26. **What is version 768 in SessionConnectRequest?** The client semantic version 0.3.0. The SBE header version is separately 12 at 1.47.0.
-27. **How does ClusterBackupAgent talk to the cluster?** On the Consensus stream (108): `BackupQuery` to a random member, authentication via `Challenge`/`ChallengeResponse` on the same stream, then `BackupResponse` back to its `responseChannel/responseStreamId`. CM adds a `ClusterSession` with Action BACKUP (client sessions: CLIENT; heartbeat: HEARTBEAT) in `pendingBackupSessions`.
+27. **How does ClusterBackupAgent talk to the cluster?** On the Consensus stream (108): `BackupQuery` to one endpoint from its shuffled list, cycling on timeout, authentication via `Challenge` on the advertised response publication and `ChallengeResponse` on the consensus publication, then `BackupResponse` back to its `responseChannel/responseStreamId`. CM adds a `ClusterSession` with Action BACKUP (client sessions: CLIENT; heartbeat: HEARTBEAT) in `pendingBackupSessions`.
 28. **Where are the standby message handlers?** The open-source Consensus Module can handle HeartbeatRequest and configured StandbySnapshot requests. The standby client belongs to Aeron Premium.
 29. **How do timers work across members?** `ScheduleTimer` is applied on all members' TimerServices; only the leader fires; the fired timer is appended as `TimerEvent` so every service handles it at the same position; followers just cancel on replay.
 30. **Which ServiceAck triggers exist?** Startup recovery (RecoveryState counter position), JoinLog, snapshot ClusterActionRequest, RequestServiceAck, ServiceTerminationPosition.
@@ -1332,7 +1332,7 @@ These are source-level findings in `cluster_messages.go` and the tagged XML. The
 33. **How does ClusterTool query members?** Reads the Cluster mark file, publishes `ClusterMembersQuery{correlationId, extended}` on the CM stream (105), receives `ClusterMembersExtendedResponse` on the Service stream (104). It hardcodes extended=true.
 34. **What are ClusterAction values?** The wire enum is SUSPEND 0, RESUME 1, SNAPSHOT 2. The eight cluster toggle values are in §2.4.
 35. **When is ClusterActionRequest.flags used?** It is optional since v11. Zero means default; flag 1 marks the SNAPSHOT action as standby.
-36. **What is the shutdown order?** Leader TerminationPosition(108) -> followers ServiceTerminationPosition(104) -> service onTerminate + ServiceAck(105) -> follower records position in RecordingLog, TerminationAck(108) -> leader terminates after all acks; service thread ends via `ClusterTerminationException`.
+36. **What is the shutdown order?** The leader sends `TerminationPosition` to followers. A follower signals its services with `ServiceTerminationPosition`. After they invoke `onTerminate()` and ack, it sends `TerminationAck`, commits the position in RecordingLog, and closes. The leader finishes after its own services terminate and it has a current-term acknowledgement at or beyond the target from each follower, or after its deadline once its services have terminated.
 37. **Which message tells clients about a new leader?** `NewLeaderEvent{leadershipTermId, clusterSessionId, leaderMemberId, ingressEndpoints}` from the new leader's CM on the egress; `onNewLeader()` reconnects Ingress.
 38. **How does the Log publication reach followers?** One MDC publication (control-mode=manual) with followers' log endpoints added as destinations; Archive records it on each member.
 39. **Does the leader read its own Log?** No: the leader CM appends and acts immediately; followers' CMs read via `LogAdapter`; services always read through `BoundedLogAdapter` up to `commit-pos`.
@@ -1363,3 +1363,6 @@ These are source-level findings in `cluster_messages.go` and the tagged XML. The
 | Legacy membership templates | 35 and 70–74 marked deprecated in schema v12. 25 and 106 remain defined. |
 | SessionEvent body | 36 B at v12; code i32 at 28, optional version i32 at 32, detail at acting block end |
 | Challenge body | 16 B: correlation id at 0, session id at 8, then length-prefixed bytes |
+| NewLeadershipTerm.isStartup | The leader’s startup flag during election replay and readiness. A steady-state canvass reply sends false. |
+| Cluster termination | After local services terminate, the leader can finish when followers reach the termination position or its deadline expires. |
+| BackupQuery.version | Client protocol semantic version 0.3.0 (768). The agent cycles through a shuffled endpoint list. |

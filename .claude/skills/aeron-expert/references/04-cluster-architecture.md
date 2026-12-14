@@ -21,7 +21,7 @@ Aeron Cluster is an implementation of the **Raft consensus algorithm** that turn
 ### 1.2 Cluster member and cluster (Raft in a nutshell)
 - **Cluster member** = state machine + Consensus Module + Log. The Log holds all inputs from different clients in a **single sequence**; each member processes inputs in that order, in single file. The Consensus Module contains the Raft algorithm: controls how the member manages its Log, when it feeds Log entries into its state machine, and how it interacts with other members. The state machine is isolated from the outside world and only takes input from the Log (needed for determinism).
 - **Cluster**: each member runs on a different machine; there is no separate process implementing A and B. One member is elected **leader**, the others are **followers**. The leader's Consensus Module receives client inputs and sequences them into its Log, and replicates the Log to followers via their Consensus Modules. A follower can reject a Log entry in some circumstances, e.g. believing it came from an old leader that has been replaced.
-- **Committed**: once the leader knows a quorum of members has the Log entry on disk, consensus is achieved; the entry is *committed*. Committed entries are never lost and are safe to process; this holds even if members crash/restart or leadership changes repeatedly. Physical safety = Log on disk on a quorum of members.
+- **Committed**: the leader computes a strict quorum from Archive recording positions and bounds the result by its own recorded position. Services can apply through the committed position. The default Archive sync level is 0, so recording can advance while writes remain in the OS page cache. Set the Archive file sync level according to the durability the deployment requires. [official: ConsensusModuleAgent.java:3066–3081; RecordingWriter.java:107–146 @1.47.0]
 - Committing a new entry implicitly commits all earlier entries. Consensus Modules feed committed entries to their state machines; with determinism, state is the same on each member. Outputs from the **leader's** state machine are sent to clients.
 - Aeron Cluster's use of Transport/Archive gives efficient alternatives to some of Raft's mechanics that do not affect how the overall algorithm works, so all the safety guarantees still hold. `[site: overview/aeron-cluster]`
 
@@ -64,7 +64,7 @@ Per cluster node (machine) the components are: **Media Driver** (Aeron Transport
 | `control-request` / `control-response` | Archive **Control Request/Response** channels between Consensus Module and its Archive. Archive subscribes to *two* control request channels: IPC (CM uses this) and UDP (Archive endpoint, used for Archive-to-Archive replication across members). | CM <-> Archive |
 | `cons-module` (a.k.a. `consensus-module` in the Archive diagram) and `service` | **IPC** log buffers between Consensus Module and Clustered Service: `cons-module` = messages toward the CM (stream 105), `service` = messages toward the service (stream 104). | CM <-> Clustered Service (IPC) |
 | `replication-1`, `log-replay` (live / catchup) | Archive flows: replication of recordings (`ReplicationSession`) and replay of the Log recording to a follower (`ReplaySession`) | leader Archive -> follower |
-| Catchup endpoint | Second destination added to follower's Log Subscription during catchup (see 2.8) | leader's Archive replay -> follower |
+| Catchup endpoint | Replay destination added before the live destination during follower catch-up (see 2.8) | leader's Archive replay -> follower |
 
 `[site: aeron-cluster/detailed-overview, overview/aeron-cluster, aeron-cluster/raft-implementation]`
 
@@ -77,7 +77,7 @@ Each cluster member listens on a number of ports for different endpoints. The fi
 | **Log** | The port follower cluster members listen on to receive live Log updates from the leader. Followers have a Log Subscription and manually add this endpoint to it as a destination (manual MDC; "destination" from the sender's perspective) when they are ready to receive live Log updates. The default log channel has no endpoint, which makes the leader's publication MDC with `control-mode=manual` (`isLogMdc`). `[official: CM:1987-1988; CMA:1616; Election.java:1262-1263 @1.47.0]` |
 | **Consensus** | The port a member listens on to receive Consensus messages from the other members. |
 | **Archive** | The port a member listens on for its Archive's Control (Request) Channel. The Archive subscribes to two control channels, one IPC (used by the local Consensus Module), one UDP (this endpoint). Used by a follower that discovers it is missing Log entries from before the start of the current leadership term: its CM asks its Archive to connect to the leader's Archive and replicate the missing Log (Archive replication). |
-| **Catchup** | The port a member listens on when it is a follower and needs catchup Log messages within the current leadership term. The follower's CM adds the Catchup endpoint as a second destination to its Log Subscription and sends the endpoint string to the leader in a `CatchupPosition` message; the leader starts an Archive replay to it. The follower listens to both the Catchup and live Log endpoints, both of which feed its Log Image log buffer. When the catchup stream reaches the start of the live stream the follower has caught up and the Catchup endpoint is removed. Javadoc recommends port 0 for the catchup endpoint (ephemeral; the follower resolves the actual port from the log subscription). `[official: CMem:447-449; Election.java:940-960 @1.47.0]` |
+| **Catchup** | The port a member listens on when it is a follower and needs catchup Log messages within the current leadership term. The follower adds the catch-up endpoint first and advertises it in `CatchupPosition`. The leader starts an Archive replay to that endpoint. As the follower nears the live log it also adds the live destination to the same subscription and Image. The follower removes the catch-up destination on `StopCatchup`. Javadoc recommends port 0 for the catchup endpoint (ephemeral; the follower resolves the actual port from the log subscription). `[official: CMem:447-449; Election.java:940-960 @1.47.0]` |
 
 Also see sections 3.2 and 6.
 
@@ -211,7 +211,7 @@ Other settings the sample helper applies (so they are *sample choices*, not defa
 2. **Leader side** (`onCatchupPosition`, only when role is LEADER and the follower has no catchup replay yet): builds the replay channel from `aeron.cluster.follower.catchup.channel` with `endpoint=<catchupEndpoint>`, `session-id=<log publication session id>`, `linger=0`, `eos=false`, and calls `archive.startReplay(logRecordingId, logPosition, Long.MAX_VALUE, channel, logStreamId)`. Replay publications are Archive `ExclusivePublication`s, so replay does not disturb the live Publication log buffer. Because the replay uses the same session id as the live log, the follower's single Image receives both streams. `[official: CMA:1072-1092 @1.47.0]`
 3. **FOLLOWER_CATCHUP_AWAIT** (12): waits for the Image for the log session; `tryJoinLogAsFollower`; then FOLLOWER_CATCHUP. Timeouts use leader heartbeat timeout.
 4. **FOLLOWER_CATCHUP** (13): polls the catchup stream up to the catchup commit position. When `isCatchupNearLive(position)` is true (the image position is within `min(termBufferLength/4, LIVE_ADD_MAX_WINDOW)` of the target; `LIVE_ADD_MAX_WINDOW` = 32 MiB, same constant as ReplayMerge) the follower adds the **live** log destination (`logEndpoint`) to the same Subscription. The two endpoints populate different regions of the same Image's log buffer. `[official: CMA:1928-1940; Election.java:1004-1028 @1.47.0]`
-5. When the commit position reaches the catchup join/commit position and the catchup destination has been removed (after the leader's `StopCatchup`, handled in `onStopCatchup` which removes the catchup destination), the follower goes to **FOLLOWER_LOG_INIT** (14) -> **FOLLOWER_LOG_AWAIT** (15) -> **FOLLOWER_READY** (16). The Archive replay is stopped. This is the **replay merge** concept (same idea as Archive `ReplayMerge`, implemented separately in the election).
+5. The follower exits catch-up once its committed position reaches both bounds, the catch-up destination has been removed, and the CM is outside SNAPSHOT. FOLLOWER_LOG_INIT goes straight to FOLLOWER_READY when the catch-up subscription is already present. A newly created live subscription takes the FOLLOWER_LOG_AWAIT path. [official: Election.java:1004–1044 @1.47.0]
 
 Contrast of the two paths:
 
@@ -245,7 +245,7 @@ Contrast of the two paths:
 - Raft has a **strong leader**: log info only flows leader -> followers; leader solely updates the log; followers treat logs as read-only; the leader needn't consult followers before updating. Electing a leader needs a quorum, so **split brain with 2 leaders is impossible**.
 
 ### 3.4 Terms
-- Term = period from one election to the next; every election starts a new term. Leader leads the whole term. A split vote ends the term without leader -> another election -> another term. Terms are consecutive integers; every inter-member message carries the current term so old/new can be detected.
+- An elected leader leads its leadership term. A failed ballot can consume a candidate term without creating a new leadership term. Several consensus messages carry a leadership or candidate term ID according to their purpose.
 - Example: leader of term 1 loses contact; followers elect new leader (term 2). If old leader reconnects and sends term 1 messages, they're ignored. If it receives a message from the new leader with term 2, it accepts and becomes a follower in term 2.
 - Each log entry contains: index, term number, message. (Diagram example: log indexes 1-4 term 1; 5-7 term 2; 8-12 term 4, term 3 was a split vote; illustrative.)
 
@@ -263,7 +263,7 @@ term    - the follower's term number (could be ahead if the sender is an old lea
 success - true if the follower accepts the entry
 ```
 In Aeron Cluster these are split across **separate mechanisms** `[site: aeron-cluster/raft]` with SBE fields confirmed `[official: XML:438-505 @1.47.0]`:
-1. entries = the Log stream itself (Transport replication, no RPC). `prevLogIndex`/`prevLogTerm` consistency check = the `logLeadershipTermId` + `logPosition` ("prev") fields of `NewLeadershipTerm` (and `leadershipTermId` of `AppendPosition`); `nextLeadershipTermId`/`nextTermBaseLogPosition`/`nextLogPosition` describe the next term.
+1. Transport carries log bytes. During catch-up negotiation, NewLeadershipTerm describes the reported log term and next-term boundaries. Its `logPosition` is the leader’s current publication position and can become the follower’s catch-up target. The follower checks for truncation against `nextTermBaseLogPosition`. [official: ConsensusModuleAgent.java:874–908; Election.java:427–455 @1.47.0]
 2. `leaderId` = `NewLeadershipTerm.leaderMemberId`, sent at the start of a term, not with every message.
 3. `leaderCommit` = `CommitPosition{leadershipTermId, logPosition, leaderMemberId}`.
 4. Result = `AppendPosition{leadershipTermId, logPosition, followerMemberId, flags}` (`flags` since schema version 8).
@@ -306,14 +306,14 @@ Strong leader: only the leader appends; followers replicate. Randomised election
 | Consensus module | Consensus Module (`ConsensusModuleAgent`) | |
 | Log | The Log: an Aeron Transport log buffer (shared memory, publication stream 100) + durable **Log Recording** in Archive | |
 | Term / term number | **Leadership term**, `leadershipTermId` ("Aeron Cluster calls them leadership terms, to distinguish them from other 'terms' in Aeron"); counter `LEADERSHIP_TERM_ID` (type id 239) | AeronCounters |
-| Log index (message 0,1,2...) | **Position**: a 64-bit byte index into the Log, starting at zero, increasing by message length + header + padding. Offset in a term buffer = position mod buffer size. | |
+| Log index (message 0,1,2...) | **Position**: a 64-bit byte index into the Log, starting at zero, increasing by message length + header + padding. Partition comes from term count modulo 3. Offset within that term is position modulo term length. | |
 | commitIndex | **CommitPosition** Counter (type id 203): byte position of the end of the last committed message (incl. padding) | |
 | Follower's matchIndex | **AppendPosition**: position the member has written to disk in its Log Recording = the Archive `rec-pos` counter (type id 100) | |
 | AppendEntries entries | Not an RPC: leader's Log Publication replicated by Transport into followers' Log Subscriptions | |
 | AppendEntries result | `AppendPosition{leadershipTermId, logPosition, followerMemberId, flags}`, sent follower CM -> leader when the recording position changes (and on a ~200 ms heartbeat timer if unchanged) | XML:488-505 |
 | AppendEntries leaderCommit | `CommitPosition{leadershipTermId, logPosition, leaderMemberId}` (sent when it changes and as heartbeat). **Not a reply** to AppendPosition: both run on independent ~200 ms timers (`aeron.cluster.leader.heartbeat.interval` default 200 ms). | CM:690-696 |
 | AppendEntries leaderId | `NewLeadershipTerm.leaderMemberId` at start of term | |
-| AppendEntries prevLogIndex/prevLogTerm | `NewLeadershipTerm.logLeadershipTermId` + `logPosition` ("prev"), plus `nextLeadershipTermId`, `nextTermBaseLogPosition`, `nextLogPosition` | XML:469-483 |
+| Log consistency and truncation | NewLeadershipTerm carries the relevant log term and next-term base. The follower tests its local append position against that base. NewLeadershipTerm.logPosition carries the leader publication position for catch-up. | Election.java:427–455 |
 | RequestVote | `RequestVote` + `Vote`; preceded by `CanvassPosition` | |
 | InstallSnapshot | not used; snapshots are Archive recordings replayed by CM/service | |
 | Heartbeat (empty AppendEntries) | `CommitPosition` (leader->followers) and `AppendPosition` (followers->leader) | |
@@ -418,7 +418,7 @@ One snapshot = **one CM recording + one recording per Clustered Service, all at 
 - `StandbySnapshotReplicator` (replicates a standby snapshot Archive-to-Archive and registers it as a normal snapshot), `replicateStandbySnapshotsForStartup()` at CM start (`CMA:292`), and `NodeControl` (separate counter `NODE_CONTROL_TOGGLE` 233, `NodeControl.ToggleState` INACTIVE 0, NEUTRAL 1, **REPLICATE_STANDBY_SNAPSHOT 2**; node-local, not cluster-wide) which triggers replication on a specific member while running (`CMA:2526`).
 - The code defines the ClusterControl standby snapshot toggle and emits SNAPSHOT with flag 1. In ClusterTool at 1.47.0, the usage comment mentions `standby-snapshot`; the command map does not register it. [official: ClusterTool.java:46–57,130–218; CMA:2450–2459 @1.47.0]
 - On restart an active member queries `recording.log` for standby snapshots; if it chooses one it replicates it into its local Archive and appends it as a normal snapshot, then loads it.
-- Counters: `STANDBY_SNAPSHOT_COUNTER` 232 and others in range 220-231 are Standby-agent counters (Premium).
+- The open-source CM allocates the standby snapshots received counter (type id 232) when `aeron.cluster.accept.standby.snapshots` is enabled. Check individual counter definitions for 220–231. The range includes transition-module ids 224–226. [official: ConsensusModule.java:1856–1868; AeronCounters.java:419–435 @1.47.0]
 
 ### 7.6 Developer replay
 Startup replays the latest snapshot and then Log messages beyond the snapshot position. The same mechanism lets developers replay a copy of the snapshot and Log Recordings (same code version) on a **single-node cluster**, even if production was multi-node. During replay the member does not connect Egress. Tip: conditional breakpoints are slow; add temporary code
@@ -443,11 +443,11 @@ When you start Aeron Cluster you start a Media Driver, Archive, Consensus Module
 5. **Clustered Service**: wrapped by a Clustered Service Agent; waits for the RecoveryState counter; loads snapshot (if any); Acks the logPosition to CM; becomes active and polls Service and Log channels.
 
 ### 8.2 Single node cluster
-Allowed; lose automatic failover; keep deterministic replay for debugging and an excellent testing boundary. No different code paths other than the Election, which goes straight to the state the leader enters upon winning. Quorum is 1: consensus considers only its own append position. Sample: `SingleNodeCluster` (ports base 9000). `[site: detailed-overview; official: quorumThreshold(1)=1]`
+Allowed; lose automatic failover; keep deterministic replay for debugging and an excellent testing boundary. Quorum is one and the election bypasses voting. The leader enables spies-simulate-connection on its single-member UDP log publication. [official: ConsensusModuleAgent.java:1603–1620; Election.java @1.47.0] Sample: `SingleNodeCluster` (ports base 9000). `[site: detailed-overview; official: quorumThreshold(1)=1]`
 
 ### 8.3 Dynamic join
 
-Aeron 1.41.0 deprecated Cluster dynamic join. The 1.47.0 release notes record removal of the remaining Java dynamic-join APIs. Operate a 1.47.0 cluster with the configured member list. Historical schema definitions and fields may still appear in recordings. [official: Aeron CHANGELOG.adoc, 1.41.0 and 1.47.0; aeron-cluster-codecs.xml @1.47.0]
+Aeron 1.41.0 deprecated Cluster dynamic join. The implementation is present in tag 1.42.0 and absent in tag 1.43.0. The 1.47.0 release notes record removal of the remaining Java dynamic-join APIs. Operate a 1.47.0 cluster with the configured member list. Historical schema definitions and fields may still appear in recordings. [official: Aeron CHANGELOG.adoc, 1.41.0 and 1.47.0; aeron-cluster-codecs.xml @1.47.0]
 
 ### 8.4 Testing approach
 Treat the Clustered Service as a bounded context: a test driver instantiates the service without Aeron, sends Log messages by calling the service directly and captures Egress; single-threaded, new instance per test (state set by sending Log messages). These tests form the bulk of the pyramid. `[site]`
@@ -460,7 +460,7 @@ Treat the Clustered Service as a bounded context: a test driver instantiates the
 - **ConsensusModuleAgent**: does all consensus work. Runs on its **own thread by default** (`AgentRunner`), or with `Context.useAgentInvoker(true)` (default false) you call an `AgentInvoker` from your own thread. `[official: CM:244,1549 @1.47.0]`
 - **ClusteredServiceAgent**: wraps your `ClusteredService`; **always runs on its own thread** (`ClusteredServiceContainer` always uses an `AgentRunner`). `[official: CSC:78,101]`
 - Plus Archive agents (Conductor, Recorder, Replayer) and Media Driver agents (Receiver, Driver Conductor, Sender).
-- `ClusteredService` callbacks: `onStart`, `onSessionOpen`, `onSessionClose`, `onSessionMessage`, `onTimerEvent`, `onTakeSnapshot`, `onRoleChange`, `onTerminate`, plus default methods `onNewLeadershipTermEvent` and `doBackgroundWork`. Service agent tick 1 ms; CM slow tick at most every 10 ms.
+- `ClusteredService` callbacks: `onStart`, `onSessionOpen`, `onSessionClose`, `onSessionMessage`, `onTimerEvent`, `onTakeSnapshot`, `onRoleChange`, `onTerminate`, plus default methods `onNewLeadershipTermEvent` and `doBackgroundWork`. Service agent tick 1 ms; CM slow tick uses a 10 ms idle interval. Productive work can make it eligible on the next cycle.
 
 ### 9.2 ClusteredMediaDriver
 `ClusteredMediaDriver` is a composite/factory (NOT an agent) that launches a **MediaDriver**, an **Archive** and a **ConsensusModule**, and closes them all on shutdown. The `ClusteredServiceAgent` is created separately by a **`ClusteredServiceContainer`**, which may run in its own process (shared memory, same machine). You need not use ClusteredMediaDriver.
@@ -478,7 +478,7 @@ ClusteredServiceContainer container = ClusteredServiceContainer.launch(
 Run 3 of everything with separate port numbers (section 2.5) and directories (Aeron dirs, Archive dirs, cluster dirs). Script: `aeron-samples/scripts/cluster/basic-auction-cluster`.
 
 ### 9.5 Required settings and per-member configuration
-- Configure the member list, ingress channel and replication channel. Member id defaults to 0 and the cluster directory to `aeron-cluster`. Give each local member its own member id and directories. The CM can create a default local Archive client context when one is not supplied. Its response stream is `clusterId × 100 + 120`. [official: CM:1614–1616,1750–1752,1917–1940 @1.47.0]
+- Configure the member list, ingress channel and replication channel. Member id defaults to 0 and the cluster directory to `aeron-cluster`. Give each local member its own member id and directories. The CM can create a default local Archive client context when one is not supplied. The auto-created response stream is `clusterId × 100 + 100 + AeronArchive.Configuration.controlResponseStreamId()`, which is 120 for cluster 0 at the default response stream. [official: CM:1614–1616,1750–1752,1917–1940 @1.47.0]
 - Configure the client ingress and egress channels. A UDP client may specify an ingress endpoint map or use one channel with a fixed endpoint. An IPC client uses a channel without an endpoint map. [official: AC:1326–1343 @1.47.0]
 - Per-member separation for a local 3-node: distinct `memberId`, ports, Aeron dirs, Archive dirs, cluster dirs.
 
@@ -580,7 +580,7 @@ Defaults from CM line ranges [official @1.47.0]; "-" = no default.
 **Correction**: the wiki Configuration-Options says the egress channel default is `aeron:udp?endpoint=localhost:0`. The code default is **null** and `AeronCluster.Context.conclude()` requires it. `[official: AC:1146; wiki: Configuration-Options.md:1734]`
 
 ### 10.4 ClusterBackup.Configuration and ClusterTool
-Backup: `aeron.cluster.backup.catchup.endpoint` null; `.catchup.channel` `aeron:udp?alias=backup|cc=cubic|so-sndbuf=512k|so-rcvbuf=512k|rcv-wnd=512k`; `.interval` 1 hour; `.response.timeout` 5 s; `.progress.timeout` 10 s; `.cool.down.interval` 30 s; `.source.type` ANY; `cluster.backup.initial.replay.start` (no `aeron.` prefix) BEGINNING. ClusterTool: `aeron.cluster.tool.timeout`, `aeron.cluster.tool.delay`, `aeron.cluster.tool.replay.channel` / `.stream.id` (103). `[official: ClusterBackup.java:314-541; ClusterTool.java:67-109 @1.47.0]`
+Backup: `aeron.cluster.backup.catchup.endpoint` can be set explicitly or derived from the configured member list, member id and member endpoints. It is unset without either configuration. `.catchup.channel` `aeron:udp?alias=backup|cc=cubic|so-sndbuf=512k|so-rcvbuf=512k|rcv-wnd=512k`; `.interval` 1 hour; `.response.timeout` 5 s; `.progress.timeout` 10 s; `.cool.down.interval` 30 s; `.source.type` ANY; `cluster.backup.initial.replay.start` (no `aeron.` prefix) BEGINNING. ClusterTool: `aeron.cluster.tool.timeout`, `aeron.cluster.tool.delay`, `aeron.cluster.tool.replay.channel` / `.stream.id` (103). `[official: ClusterBackup.java:314-541; ClusterTool.java:67-109 @1.47.0]`
 
 ### 10.5 Enums and constants
 - `ConsensusModule.State`: INIT 0, ACTIVE 1, SUSPENDED 2, SNAPSHOT 3, QUITTING 4, TERMINATING 5, CLOSED 6.
@@ -619,7 +619,7 @@ Backup: `aeron.cluster.backup.catchup.endpoint` null; `.catchup.channel` `aeron:
 18. **How is split-vote livelock avoided?** Randomised nomination deadline (election timeout 1 s base; chapter 07).
 19. **How does a voter decide?** Up-to-date check: compare last log term first, then position.
 20. **Can the service read the system clock?** No; use cluster time from the Log timestamp (`onSessionMessage` timestamp / `Cluster.time()`). Default unit ms (`aeron.cluster.clock`).
-21. **How do I schedule a timer?** `cluster.scheduleTimer(correlationId, deadline)`; the CM appends a `TimerEvent` at the deadline, delivered to `onTimerEvent` on each member.
+21. **How do I schedule a timer?** Call `cluster.scheduleTimer(correlationId, deadline)` with a deadline in cluster time units. On expiry the leader offers a TimerEvent using the current cluster time, subject to timer polling resolution and retries if back-pressured. Each service handles the committed event.
 22. **Random numbers / threads / other services?** No (non-deterministic) unless seeded identically; logging and metrics are tolerated.
 23. **Are snapshots automatic?** No. `ClusterTool snapshot` or `AeronCluster.sendAdminRequestToTakeASnapshot(correlationId)`. All members stop processing at the same Log position (latency spike).
 24. **What does a snapshot consist of?** One CM recording (snapshot stream 107) + one recording per service (stream 106), same Log position, entries in `recording.log`.
@@ -629,18 +629,18 @@ Backup: `aeron.cluster.backup.catchup.endpoint` null; `.catchup.channel` `aeron:
 28. **Then what are SHUTDOWN/ABORT/STANDBY_SNAPSHOT?** Values of the `ClusterControl.ToggleState` counter (INACTIVE 0, NEUTRAL 1, SUSPEND 2, RESUME 3, SNAPSHOT 4, SHUTDOWN 5, ABORT 6, STANDBY_SNAPSHOT 7), not of ClusterAction.
 29. **What if one service fails its snapshot?** Its ack carries NULL_VALUE; the CM logs "service=N failed to take snapshot" and does not record the snapshot set.
 30. **How is a snapshot loaded?** CM builds a RecoveryPlan, creates the RecoveryState counter, replays its snapshot recording, services replay theirs and ack their log position; then Election.
-31. **Is standby snapshot Premium only?** The standby member product is Premium. The active-member side (`StandbySnapshot` message, `STANDBY_SNAPSHOT` recording.log entry type 2, `StandbySnapshotReplicator`, `NodeControl`, `ClusterTool standby-snapshot`, `aeron.cluster.accept.standby.snapshots` default false) is in open source at 1.47.0.
+31. **How does standby snapshot support divide?** Aeron Premium supplies the standby deployment. Open-source members can receive the StandbySnapshot message, store entry type 2 and replicate snapshots via the node control toggle when enabled. The 1.47.0 CLI command map does not register `standby-snapshot`.
 32. **What does NodeControl do?** Node-local toggle (`REPLICATE_STANDBY_SNAPSHOT`=2) via the `NODE_CONTROL_TOGGLE` counter (233) to replicate standby snapshots into this member's Archive.
 33. **Do followers send responses to clients?** Services on followers fake a successful send; only the leader's egress reaches clients.
 34. **What happens to client sessions on a leader change?** Follower CMs kept the session list from Log messages; the new leader contacts all clients to switch Ingress and connects to their Egress.
 35. **Does a debugger replay need other members?** No; a single-node cluster replays snapshot + Log copies without Egress.
-36. **What changes in a single-node cluster?** Only the Election; quorum is 1.
+36. **What changes in a single-node cluster?** Quorum is one, voting is bypassed, and the leader’s single-member UDP log publication enables spies-simulate-connection.
 37. **Can I add a member at runtime?** Aeron 1.47.0 uses the configured member list. Dynamic join was deprecated in 1.41.0 and the remaining Java APIs were removed in 1.47.0.
 38. **Which threads?** ConsensusModuleAgent: own thread by default or an invoker; ClusteredServiceAgent: always its own thread.
 39. **How do I start a node?** `ClusteredMediaDriver.launch(mdCtx, archiveCtx, cmCtx)` then `ClusteredServiceContainer.launch(csCtx)`.
 40. **Can the service run in another process?** Yes, same machine (shared memory).
 41. **How do multiple services communicate?** Only via messages appended to the Log (ingress), going to the back of the queue.
-42. **Buffer offset from position?** `position mod buffer size`; positions never reset.
+42. **How does a position select a log-buffer offset?** Partition index is `(position >>> positionBitsToShift) % 3`. Term offset is `position & (termLength - 1)`. A log position is an absolute byte position.
 43. **Which stream ids are used?** Log 100, ingress 101, egress 102, replay 103, CM->service 104, service->CM 105, service snapshot 106, CM snapshot 107, consensus 108; Archive control 10/20/30.
 44. **Which direction is 104 vs 105?** 104 = CM publishes, service subscribes; 105 = service publishes, CM subscribes.
 45. **What is the default consensus channel?** `aeron:udp?term-length=64k` at 1.47.0; `aeron:udp` in master.
@@ -656,11 +656,11 @@ Backup: `aeron.cluster.backup.catchup.endpoint` null; `.catchup.channel` `aeron:
 
 - Members string: `id,ingress,consensus,log,catchup,archive[,archiveResp[,egressResp]]|...` (6-8 fields; `member.endpoints` 5 fields). Quorum `(n>>1)+1`: 1/2/3/4/5 -> 1/2/2/3/3.
 - Sample ports (aeron-samples only): `9000 + 100*member + {1 archive, 2 ingress, 3 consensus, 4 log, 5 catchup, 6 log-control (unused)}`. Library defaults: none.
-- Streams: log 100 | ingress 101 | egress 102 | replay 103 | CM->svc 104 | svc->CM 105 | svc snapshot 106 | CM snapshot 107 | consensus 108 | archive ctl 10 / resp 20 / events 30.
+- Streams: log 100 | ingress 101 | egress 102 | replay 103 | CM->svc 104 | svc->CM 105 | svc snapshot 106 | CM snapshot 107 | consensus 108 | Archive request 10 / client response default 20 / events 30. The CM’s auto-created local response stream is 120 for cluster 0 at default settings.
 - Default channels: log `aeron:udp?term-length=64m` (MDC); consensus `aeron:udp?term-length=64k`; ipc control `aeron:ipc?term-length=128k`; snapshot `aeron:ipc?alias=snapshot`; replay `aeron:ipc`; follower catchup `aeron:udp`; leader archive control `aeron:udp?term-length=64k`; ingress/egress/replication: none.
 - Timers: session 10 s, leader heartbeat timeout 10 s, heartbeat interval 200 ms, election timeout 1 s, status interval 100 ms, canvass (startup) 60 s, termination 10 s, max sessions 10, service count 1, ingress/log fragment limit 50.
 - Enums: `State` INIT0 ACTIVE1 SUSPENDED2 SNAPSHOT3 QUITTING4 TERMINATING5 CLOSED6; `ClusterAction` SUSPEND0 RESUME1 SNAPSHOT2 (+flags); Toggle INACTIVE0 NEUTRAL1 SUSPEND2 RESUME3 SNAPSHOT4 SHUTDOWN5 ABORT6 STANDBY_SNAPSHOT7; `EventCode` OK0 ERROR1 REDIRECT2 AUTHENTICATION_REJECTED3 CLOSED4; `CloseReason` CLIENT_ACTION0 SERVICE_ACTION1 TIMEOUT2; `ClusterTimeUnit` MILLIS0 MICROS1 NANOS2.
-- Raft -> Aeron: term = leadershipTermId; index = position (byte); commitIndex = CommitPosition counter 203; AppendEntries reply = AppendPosition msg (value = Archive rec-pos); leaderCommit = CommitPosition msg; leaderId = NewLeadershipTerm.leaderMemberId; prevLog* = NewLeadershipTerm.logLeadershipTermId/logPosition.
+- Raft mapping: leadershipTermId is the term, position is the log byte index, and type id 203 is the commit-position counter. AppendPosition reports a member’s recorded progress. NewLeadershipTerm carries next-term boundaries and the leader’s current position for catch-up.
 - Election states for data transfer: FOLLOWER_LOG_REPLICATION 9 (replication), FOLLOWER_CATCHUP_INIT/AWAIT/CATCHUP 11/12/13 (catchup), LEADER_LOG_REPLICATION 5.
 - Live-join window for catchup: `min(termLength/4, 32 MiB)`.
 - Snapshot: manual; toggle SNAPSHOT -> `ClusterAction` SNAPSHOT in the Log; one CM recording + one per service, same position, appended to `recording.log`; Snapshot marker type ids: CM 1, service 2.

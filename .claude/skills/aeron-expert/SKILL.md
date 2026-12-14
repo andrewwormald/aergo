@@ -11,7 +11,7 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 
 1. Use the quick reference for common constants. Read the routed chapter for guards, field layouts, examples and provenance.
 2. Identify the relevant release. For an exact number or behavior, cite the implementation or schema at that release. For an inference, show how it follows from the source. Use the wiki for explanatory context and its versioned guidance.
-3. Chapters 01–08 incorporate corrections inline. Chapters 00 and 09 preserve the earlier overview and trace analysis. Check the historical verification reports (chapter 10) before using claims from those two chapters, especially glossary enums, quorum, election timing, and RecoveryPlan positions. Apply the corresponding corrected chapter when interpreting trace examples.
+3. Use chapter 00 for the glossary and chapter 09 for the follower-offline trace. Interpret the trace with the corresponding chapter on the runtime or wire protocol and keep observations from the sample distinct from release-wide guarantees.
 4. Chapters 10–12 preserve the verification reports and supporting tables. The upstream implementation at the selected version resolves conflicts, including where these audit references predate a correction.
 5. Use `references/INDEX-source-pages.md` to find bundled example pages and source links. The follower-offline trace is distilled in chapter 09. If a question depends on an omitted event or payload, consult the original trace.
 
@@ -27,7 +27,7 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | Consensus Module & Clustered Service: duty cycles, sessions & auth/challenge, ingress->log, services, timers, cluster time, snapshots in CM/service | references/06-consensus-module-and-service.md |
 | Elections: every state, transitions, timeouts, voting rules, replication/catchup/replay, message-by-state matrix | references/07-elections.md |
 | Every cluster message with fields, stream ids per family, channels, SBE header, template ids | references/08-cluster-messages.md |
-| Historical verification reports and corrections for overview and trace chapters | references/10-official-verification-errata.md |
+| Historical verification reports and upstream source pointers | references/10-official-verification-errata.md |
 | Verification supplements: byte layouts (log buffer, frames, cnc.dat, catalog, mark files, recording.log), enums, SBE message table with offsets, state tables, command/event ids | references/11-official-supplements.md |
 | Release configuration properties, defaults, env vars (C driver), counters, wiki-vs-code discrepancies | references/12-official-config-and-defaults.md |
 | Real traced example: 3 nodes, multiple leadership terms, follower offline then catching up (actual payloads/values) | references/09-cluster-deep-dive-trace.md |
@@ -40,7 +40,7 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 
 | Item | Value |
 |---|---|
-| Files | `cnc.dat`, `loss-report.dat`, `publications/<regId>.logbuffer`, `images/<regId>.logbuffer` (shared memory, `/dev/shm`) |
+| Files | `cnc.dat`, `loss-report.dat`, `publications/<regId>.logbuffer`, `images/<regId>.logbuffer` (memory-mapped files in the configured Aeron directory) |
 | Log buffer layout | Three equal terms, optional alignment padding, then 4 KiB metadata starting at file length − 4,096 |
 | Term length | 2^16 .. 2^30 (64 KB - 1 GB); max msg = termLength/8, <= 16 MB |
 | Active term / id | `count % 3`; `InitialTermId + count` |
@@ -51,6 +51,8 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | UDP and IPC defaults | MTU 1,408 B (payload max 1,376 B); default term length 16 MiB UDP, 64 MiB IPC |
 | Page size | default 4 KB, up to 1 GB |
 | Metadata offsets (from section start) | 0x00 tail0, 0x08 tail1, 0x10 tail2, 0x18 activeTermCount, 0x80 EOS pos, 0x88 isConnected, 0x8C activeTransportCount, 0x100 regId(8), 0x108 initialTermId, 0x10C hdrLen, 0x110 MTU, 0x114 termLen, 0x118 pageSize, 0x140 default frame header (32B) |
+| Network Image metadata | The receiver-side Image correlation ID identifies the Image, names the log file, and is stored at metadata offset 0x100. |
+| Connected flag | Set according to driver connection state. For a network publication, configured simulated connection can count a local spy. |
 | Example 64KB log file | metadata at 0x30000, file end 0x31000 |
 | cnc.dat header | 48 B (aligned 128): ver, 5 lengths, liveness timeout 10 s, start ts, PID |
 | Default cnc sections | to-driver 1 MB + 0x300; to-clients 1 MB + 0x80; counters meta 4 MB; counter values 1 MB; error log 1 MB; total 8,389,632 -> 8,392,704 file |
@@ -68,17 +70,18 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | Item | Value |
 |---|---|
 | SETUP interval | 100 ms |
-| Sender connection timeout (since last SM) | 5 s -> hasReceivers=false -> pub-lmt=snd-pos |
+| Sender connection timeout | 5 s since the last SM clears receiver presence. The driver reduces pub-lmt to snd-pos when neither receiver requirements nor the simulated spy condition is met. |
 | Conductor resource timer check | Every 1 s by default. Rechecks connection state and timeouts. |
 | Image liveness timeout | 10 s since last packet |
 | DRAINING → LINGER | Drained and five configured SM timeouts elapsed (1 s with the 200 ms default) |
 | Blocked tryClaim unblock | > 15 s -> PAD, UNBLOCKED_PUBLICATIONS++ |
 | Default receiver window | min(128 KB, termLength/2) |
 | Publication window | Half a term by default; configured positive window capped at half a term |
+| Offer position check | Java checks the starting position against pub-lmt. An accepted offer can end above the current limit. |
 | Network pub-lmt | `min(snd-pos, spy positions...) + termWindowLength` while eligible, otherwise reduced to `snd-pos` |
 | IPC pub-lmt | `min(sub-pos) + termWindowLength` on crossing the trip limit. With no subscribers, reduced to the consumer position. |
-| snd-lmt | flow control(min(sub-pos), receiverWindowLength) |
-| Publication clean point | Minimum sender/spy position minus term length, or sender position minus term length when disconnected. IPC cleans to minimum subscriber position or consumer position. |
+| snd-lmt | Flow-control strategy applied to receiver positions and windows; min/tagged can also lower the limit on idle. |
+| Publication clean point | Minimum sender and participating spy positions minus a term. The sender position supplies the bound when no spy participates. IPC cleans to minimum subscriber position or consumer position. |
 | Image clean point | `min(sub-pos) - termLength` |
 | Conductor rebuild start | max(current rebuild position, highest subscriber position) |
 | Tail counter | TermId in high 32, TermOffset in low 32; TC0 start 0x3ed00000000 for TermId 1005 |
@@ -116,11 +119,13 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | ReplayBuffer | 1 MB (`aeron.archive.file.io.max.length`) |
 | Replay connect timeout | 5 s -> INACTIVE |
 | ReplaySession states | INIT → REPLAY → INACTIVE → DONE. A length of −1 requests the entire available range. |
+| Replay length | The position check uses each frame’s start. Replay can send the complete final DATA frame across a non-frame-aligned bound. |
 | replaySessionId | upper 32 = replayId (from 1), lower 32 = replay Publication sessionId |
 | SourceLocation | LOCAL 0 for a sending-side UDP spy, REMOTE 1 for a receiving-side UDP subscription. IPC is resolved independently. |
 | Recorder counters | 44 max write ns, 45 total write bytes, 46 total write ns (example ids) |
 | Replayer counters | 47 max read ns, 48 total read bytes, 49 total read ns (example ids) |
-| Recording events | RecordingStarted / RecordingProgress / RecordingStopped (channel disabled by default; multicast or MDC) |
+| Recording events | RecordingStarted / RecordingProgress / RecordingStopped (disabled by default, configured publication URI, dynamic UDP MDC by default) |
+| Padding and progress | The recorder writes the PAD header and advances across the full padding. Progress notifications can coalesce. |
 | ReplayMerge live join | UDP manual MDS, gap ≤ min(term length / 4, 32 MiB) |
 | Session creation | AuthConnectRequest -> ControlSession(controlSessionId) -> ControlResponse(OK) |
 | Recording example | TermLength 2 MB, InitialTermId 1005, segment 4 MB: `0-0.rec`, `0-4194304.rec` |
@@ -133,11 +138,11 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 
 - Members string: `id,ingress,consensus,log,catchup,archive[,archiveResp[,egressResp]]|...` (6-8 fields; `member.endpoints` 5 fields). Quorum `(n>>1)+1`: 1/2/3/4/5 -> 1/2/2/3/3.
 - Sample ports (aeron-samples only): `9000 + 100*member + {1 archive, 2 ingress, 3 consensus, 4 log, 5 catchup, 6 log-control (unused)}`. Library defaults: none.
-- Streams: log 100 | ingress 101 | egress 102 | replay 103 | CM->svc 104 | svc->CM 105 | svc snapshot 106 | CM snapshot 107 | consensus 108 | archive ctl 10 / resp 20 / events 30.
+- Streams: log 100 | ingress 101 | egress 102 | replay 103 | CM->svc 104 | svc->CM 105 | svc snapshot 106 | CM snapshot 107 | consensus 108 | Archive request 10 / client response default 20 / events 30. The CM’s auto-created local response stream is 120 for cluster 0 at default settings.
 - Default channels: log `aeron:udp?term-length=64m` (MDC); consensus `aeron:udp?term-length=64k`; ipc control `aeron:ipc?term-length=128k`; snapshot `aeron:ipc?alias=snapshot`; replay `aeron:ipc`; follower catchup `aeron:udp`; leader archive control `aeron:udp?term-length=64k`; ingress/egress/replication: none.
 - Timers: session 10 s, leader heartbeat timeout 10 s, heartbeat interval 200 ms, election timeout 1 s, status interval 100 ms, canvass (startup) 60 s, termination 10 s, max sessions 10, service count 1, ingress/log fragment limit 50.
 - Enums: `State` INIT0 ACTIVE1 SUSPENDED2 SNAPSHOT3 QUITTING4 TERMINATING5 CLOSED6; `ClusterAction` SUSPEND0 RESUME1 SNAPSHOT2 (+flags); Toggle INACTIVE0 NEUTRAL1 SUSPEND2 RESUME3 SNAPSHOT4 SHUTDOWN5 ABORT6 STANDBY_SNAPSHOT7; `EventCode` OK0 ERROR1 REDIRECT2 AUTHENTICATION_REJECTED3 CLOSED4; `CloseReason` CLIENT_ACTION0 SERVICE_ACTION1 TIMEOUT2; `ClusterTimeUnit` MILLIS0 MICROS1 NANOS2.
-- Raft -> Aeron: term = leadershipTermId; index = position (byte); commitIndex = CommitPosition counter 203; AppendEntries reply = AppendPosition msg (value = Archive rec-pos); leaderCommit = CommitPosition msg; leaderId = NewLeadershipTerm.leaderMemberId; prevLog* = NewLeadershipTerm.logLeadershipTermId/logPosition.
+- Raft mapping: leadershipTermId is the term, position is the log byte index, and type id 203 is the commit-position counter. AppendPosition reports a member’s recorded progress. NewLeadershipTerm carries next-term boundaries and the leader’s current position for catch-up.
 - Election states for data transfer: FOLLOWER_LOG_REPLICATION 9 (replication), FOLLOWER_CATCHUP_INIT/AWAIT/CATCHUP 11/12/13 (catchup), LEADER_LOG_REPLICATION 5.
 - Live-join window for catchup: `min(termLength/4, 32 MiB)`.
 - Snapshot: manual; toggle SNAPSHOT -> `ClusterAction` SNAPSHOT in the Log; one CM recording + one per service, same position, appended to `recording.log`; Snapshot marker type ids: CM 1, service 2.
@@ -153,7 +158,7 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 |---|---|
 | Client class | `io.aeron.cluster.client.AeronCluster` (Configuration, Context, AsyncConnect inner classes) |
 | Egress channel example | `aeron:udp?endpoint=<client host>:0` (0 = ephemeral, resolved and sent in SessionConnectRequest) |
-| Ingress channel | `aeron:udp` or multicast |
+| Ingress channel | UDP with an optional endpoint map. IPC ingress is opt-in (`aeron.cluster.ingress.ipc.allowed`) and leader-only. |
 | Ingress endpoints | `0=<host>:<port>,1=<host>:<port>,2=<host>:<port>` |
 | Default Ingress publication | ExclusivePublication (ConcurrentPublication configurable) |
 | AsyncConnect | CREATE_EGRESS_SUBSCRIPTION (−1), CREATE_INGRESS_PUBLICATIONS (0), AWAIT_PUBLICATION_CONNECTED (1), SEND_MESSAGE (2), POLL_RESPONSE (3), CONCLUDE_CONNECT (4), DONE (5) |
@@ -161,8 +166,8 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | Connect result | clusterSessionId, leadershipTermId, leaderMemberId |
 | Auto-reconnect | No (follows leader changes only) |
 | Auth default | off; empty CredentialsSupplier; no-op Authenticator |
-| CM files in clusterDir | cluster-mark.dat, recording.log, node-state.dat |
-| Service files | cluster-mark-service-<id>.dat |
+| CM files | recording.log and node-state.dat in clusterDir. cluster-mark.dat in markFileDir, with a link in clusterDir when separate. |
+| Service mark file | cluster-mark-service-<id>.dat in markFileDir (defaults to clusterDir) |
 | Transient files | cnc.dat, loss-report.dat, log buffers (deleted at Media Driver start) |
 | Persistent | Archive Recordings (log segments, snapshots), archive.catalog, archive-mark.dat |
 | recording.log fields | recordingId, leadershipTermId, termBaseLogPosition, logPosition, timestamp, serviceId, type, isValid, entryIndex |
@@ -192,7 +197,7 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | Mark file update / staleness | 1 s / 10 s |
 | Session timeout | 10 s (`aeron.cluster.session.timeout`, `SESSION_TIMEOUT_DEFAULT_NS`) |
 | Leader heartbeat timeout | 10 s (`aeron.cluster.leader.heartbeat.timeout`) |
-| Commit/AppendPosition resend | on change or 200 ms |
+| Commit/AppendPosition resend | Steady-state commit on advancement or heartbeat. Follower append position on progress or heartbeat. Default interval 200 ms. |
 | CM role and state | FOLLOWER initially. State codes INIT 0, ACTIVE 1, SUSPENDED 2, SNAPSHOT 3, QUITTING 4, TERMINATING 5, CLOSED 6. |
 | ClusterSession.State | INIT, CONNECTING, CONNECTED, CHALLENGED, AUTHENTICATED, REJECTED, OPEN, CLOSING, INVALID, CLOSED |
 | ClusterSession.Action | CLIENT, BACKUP, HEARTBEAT, STANDBY_SNAPSHOT |
@@ -202,8 +207,8 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | CM snapshot | BEGIN, ConsensusModule, OPEN/CLOSING ClusterSession records, Timer records, each PendingMessageTracker and its raw pending messages, END, optional extension data |
 | Service snapshot | BEGIN, ClientSession records, END, then application data |
 | ClientSession snapshot | clusterSessionId long, responseStreamId int, responseChannel String, encodedPrincipal byte[] |
-| CM mark/other files | cluster-mark.dat, node-state.dat, recording.log |
-| CS mark file | `cluster-mark-` ... `service-0.dat` |
+| CM files | recording.log and node-state.dat in clusterDir. cluster-mark.dat is in the mark directory. |
+| Service mark file | cluster-mark-service-<id>.dat in markFileDir (defaults to clusterDir) |
 | CM adapters | Consensus, Ingress, Log, ConsensusModule |
 | CS adapters | BoundedLogAdapter (Log, <= commit-pos), ServiceAdapter |
 | Service msgs (CM->CS) | JoinLog, ServiceTerminationPosition, RequestServiceAck |
@@ -229,7 +234,7 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | Startup canvass timeout | 60 s from CANVASS state entry until the startup election first leaves CANVASS; unanimity can proceed earlier |
 | Leader heartbeat timeout | 10 s (`aeron.cluster.leader.heartbeat.timeout`) |
 | `aeron.cluster.leader.heartbeat.interval` | 200 ms default for leader new-term/commit retransmission and follower position heartbeats |
-| LEADER_READY quorum wait | 10 s |
+| LEADER_READY | At first checks positions of members with recorded ballots. After 10 s by default, a quorum at the required position is sufficient. |
 | Catch-up live join | Image position reaches max(catchup join, catchup commit) minus min(term length / 4, 32 MiB) |
 | replayChannel / replayStreamId | `aeron:ipc` / 103 |
 | logStreamId | 100 |
@@ -244,7 +249,7 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | onReplayNewLeadershipTermEvent accepted in | FOLLOWER_CATCHUP, FOLLOWER_REPLAY |
 | Example positions | A=1312, B=2848, C=4064, D=6496 (moving 6592, 6656, 6880) |
 | Example JoinLog ids | replay session 1448296859 (stream 103), live 1448296858 (stream 100) |
-| Triggers | unexpected newer-term msgs; RecordingSignalEvent stop; leader no AppendPosition 10 s; follower no CommitPosition 10 s; Log Image closed |
+| Triggers | Relevant newer-term traffic, unexpected recording stop, inactive quorum, leader heartbeat timeout, or log Image closure |
 | Election states | Counter codes 0–17, INIT through CLOSED; see §3 |
 | Follower replay versus live | Local bounded Archive replay on stream 103; in-term catch-up and live log use stream 100 |
 
@@ -273,3 +278,6 @@ The baseline is Aeron **1.44.0** for Transport and Archive, and **1.47.0** for C
 | Legacy membership templates | 35 and 70–74 marked deprecated in schema v12. 25 and 106 remain defined. |
 | SessionEvent body | 36 B at v12; code i32 at 28, optional version i32 at 32, detail at acting block end |
 | Challenge body | 16 B: correlation id at 0, session id at 8, then length-prefixed bytes |
+| NewLeadershipTerm.isStartup | The leader’s startup flag during election replay and readiness. A steady-state canvass reply sends false. |
+| Cluster termination | After local services terminate, the leader can finish when followers reach the termination position or its deadline expires. |
+| BackupQuery.version | Client protocol semantic version 0.3.0 (768). The agent cycles through a shuffled endpoint list. |

@@ -176,9 +176,9 @@ All Java system properties; no env vars. `Archive.Configuration` (Archive.java) 
 | aeron.archive.replay.linger.timeout | = driver publicationLingerTimeoutNs (5 s) | | :408-416 / 462-471 |
 | aeron.archive.conductor/recorder/replayer.cycle.threshold | 1000 ms each (**100 ms in master**) | | :422-447 / 478-508 |
 | aeron.archive.dir.delete.on.start | false | | :452 / 514; Archive.java:861 @ T47 |
-| aeron.archive.replication.channel | null (must be set to use replicate) | | :457 / 520; :871 |
+| aeron.archive.replication.channel | null default. The Archive server context requires a value at startup. | | Archive.java:1056–1059 @1.44.0 |
 | aeron.archive.authenticator.supplier | io.aeron.security.DefaultAuthenticatorSupplier | | :462-468 / 526-533 |
-| aeron.archive.authorisation.service.supplier | default allows all? (DEFAULT_AUTHORISATION_SERVICE_SUPPLIER; see Archive.java:480 @ T44 / 546 @ T47) | | |
+| aeron.archive.authorisation.service.supplier | Built-in `AuthorisationService.ALLOW_ALL` | | Archive.java:480–481 @1.44.0 and :546 @1.47.0 |
 | aeron.archive.error.buffer.length | 1 MiB | | :496-501 / 563-569 |
 | aeron.archive.record.checksum / aeron.archive.replay.checksum | null (none) | class name or alias (Crc32, Crc32c) | :507,513 / 576,583 |
 | aeron.archive.id | NULL_VALUE (derived from archive when unset) | | :519 / 590; Archive.java:980 |
@@ -191,7 +191,7 @@ All Java system properties; no env vars. `Archive.Configuration` (Archive.java) 
 |---|---|---|
 | aeron.archive.control.channel | **null** - must be supplied (server `Archive.Context.controlChannel`, client `controlRequestChannel`) | 2612,2813-2816 |
 | aeron.archive.control.stream.id | 10 | 2618-2624 |
-| aeron.archive.local.control.channel | `aeron:ipc?term-length=64k` | 2630-2636 |
+| aeron.archive.local.control.channel | `aeron:ipc` in 1.44.0. `aeron:ipc?term-length=64k` in 1.47.0. | AeronArchive.java @1.44.0 and @1.47.0 |
 | aeron.archive.local.control.stream.id | 10 (= CONTROL_STREAM_ID_DEFAULT) | 2642-2648 |
 | aeron.archive.control.response.channel | null - client must supply | 2666 |
 | aeron.archive.control.response.stream.id | 20 | 2672-2678 |
@@ -478,7 +478,6 @@ Note: the spec'd ids ConsensusModule uses are `CONSENSUS_MODULE_STATE_TYPE_ID`=2
 
 ## F. Open / unverified
 - Agrona aliases (backoff, busy-spin, sleep-ns, sleep-ms, yield, noop, controllable) and CountersReader METADATA_LENGTH/COUNTER_LENGTH (512/128) are from agrona knowledge; agrona sources/jars are not in the local tree.
-- Archive authorisation-service default semantics (Archive.java:480 @ T44, 546 @ T47) not read in detail.
 - Master SystemCounterDescriptor ids beyond 35 not fully enumerated.
 - C master defaults only spot-checked (sparse, NAK, resource limit, counters, error, congestion symbol).
 - Aeron-Archive.md wiki and other wiki pages (Media-Driver-Operation.md, Channel-Configuration.md) were only grepped for config statements, not compared exhaustively.

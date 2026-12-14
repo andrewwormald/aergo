@@ -1,10 +1,8 @@
-# Chapter 10 - OFFICIAL VERIFICATION ERRATA (overrides chapters 00-09 and SKILL.md CORE rows)
+# Chapter 10 — Historical Aeron verification reports
 
-Every claim in chapters 00-09 (distilled from the UNOFFICIAL site theaeronfiles.com) was re-checked against OFFICIAL sources: the Aeron source code at tags 1.44.0 (~late-2023, Transport/Archive) and 1.47.0 (Cluster), master 1.55.0-SNAPSHOT (Dec 2026), and the official wiki (github.com/aeron-io/aeron/wiki), plus the official SBE XML schemas. Where official code and wiki disagree, CODE at the relevant tag wins.
+These reports record the first audit of the chapters distilled from The Aeron Files. The reports use Aeron 1.44.0 for Transport and Archive and 1.47.0 for Cluster, and identify observations from the wiki or upstream master where relevant. The topical chapters incorporate subsequent corrections. When wording differs, check the implementation and schema at the release in question.
 
-HOW TO USE: if a chapter statement conflicts with this errata, THIS FILE WINS. Each report below has: Summary, A (wrong/misleading claims with evidence), B (stale-in-master = true at the tag, changed since), C (UNVERIFIED/DERIVED/OUTSIDE-SOURCE items now resolved), E (what was verified correct), F (still unverifiable), and sometimes G. The authoritative new content (layouts, tables, defaults) is in chapter 11 (supplements) and chapter 12 (config & defaults).
-Caveats: reports were written by separate agents; a few contain leftover self-correction prose - the LATER statement in a report supersedes an earlier one. Items an agent marked unverified remain unverified. Evidence cites path:line at a tag in the aeron-io/aeron repo.
-
+The reports retain the original A–G sections and their source pointers. Some open findings were later resolved. For instance, legacy dynamic join was deprecated in 1.41.0, its implementation was absent in 1.43.0, and 1.47.0 removed remaining deprecated API. Chapters 11–12 provide supporting layouts and configuration tables.
 
 ---
 

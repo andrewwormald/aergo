@@ -25,13 +25,13 @@ GitHub link base for 1.47.0: `https://github.com/aeron-io/aeron/blob/1.47.0/aero
 
 | Capability | Notes |
 |---|---|
-| Send messages to the cluster | `tryClaim()` / `offer()` on the Ingress Publication |
+| Send messages to the cluster | Use `AeronCluster.tryClaim()` or `AeronCluster.offer()` to add the session prefix. A raw publication call requires the caller to encode that header. [official: AeronCluster.java:387–410 @1.47.0] |
 | Poll the Egress | needed regularly: picks up Egress messages and detects leadership changes |
 | Send keepalive | when not sending Ingress regularly; prevents the cluster timing out the connection |
 | Request a snapshot | (`sendAdminRequestToTakeASnapshot()` per snapshots page) - same effect as ClusterTool snapshot |
 | Close the connection | |
 
-Every Ingress message must carry the **`clusterSessionId`** assigned by the leader at connect time (see 1.5, CONCLUDE_CONNECT) [src: aeron-cluster/client].
+AeronCluster includes the assigned `clusterSessionId` on subsequent session messages. The initial SessionConnectRequest carries a correlation id and response details before any session id is assigned. See the schema in chapter 08.
 
 ### 1.3 Configuration vs Context
 
@@ -58,10 +58,10 @@ Settings a client application must (normally) set on the Context (see the code s
 `AeronCluster.connect(Context)` (`#L107`) connects to the cluster and returns an `AeronCluster` client object. The page has a 5-step animation; participants in the diagram: Client Application (Client Code, EgressListener), Context (concluded), AsyncConnect, Transport Client (Client Conductor, Egress Subscription, Ingress Publication), AeronCluster (Client), and Media Driver (Sender, Receiver, Driver Conductor). [src: aeron-cluster/client]
 
 1. The Client Application calls `AeronCluster.connect(Context)`, which first **'concludes'** the `AeronCluster.Context` (`#L1279`). The main job of conclude is to **create the Aeron Transport client, which connects to the Media Driver**.
-2. `connect()` creates an **`AsyncConnect`** object (`#L1829`), passing the concluded Context. AsyncConnect is what actually connects to the cluster, before creating the `AeronCluster` object. It is **async** because the caller (`connect()`) must keep **polling** it to progress the connection and can do other work between polls. **If the transport client was configured with an AgentInvoker instead of its own thread for the Client Conductor, `connect()` must invoke the AgentInvoker after each poll.**
+2. `connect()` uses AsyncConnect internally and synchronously polls it until completion or error. Use `asyncConnect()` to get a pollable object and interleave other work. The synchronous wrapper invokes the Aeron client conductor if it uses an AgentInvoker. [official: AeronCluster.java:107–146,183–190 @1.47.0]
 3. AsyncConnect **creates the Egress Subscription**, then **creates Ingress Publications** to the cluster members and **sends a `SessionConnectRequest` to the first one that connects**. If it connected to a follower, it is **redirected to the leader**. On success the **leader returns a `SessionEvent` with `EventCode` = `OK`**.
 4. When finished there is an **Ingress connection to the leader**, and the leader has an **Egress connection back to the client**.
-5. AsyncConnect finishes by creating the `AeronCluster` object, passing it the Context, Ingress Publication and Egress Subscription, plus values returned by the leader: **`clusterSessionId`** (must be passed in all subsequent Ingress messages), current **`leadershipTermId`**, and **`leaderMemberId`**. **Any Ingress Publications to followers are closed at this point.**
+5. AsyncConnect finishes by creating the `AeronCluster` object, passing it the Context, Ingress Publication and Egress Subscription, plus values returned by the leader: **`clusterSessionId`** (identifies the connected session), current **`leadershipTermId`**, and **`leaderMemberId`**. **Any Ingress Publications to followers are closed at this point.**
 6. `connect()` returns the `AeronCluster` to the application, which uses it to publish on Ingress and poll Egress (messages delivered to the EgressListener).
 
 Connection flow, as ASCII:
@@ -155,14 +155,14 @@ Diagram elements (from the figure): Clustered Service; Consensus Module; IPC str
 |---|---|---|---|
 | `cnc.dat` | Aeron Transport (Media Driver) | **transient** (deleted each Media Driver start) | command-and-control; also holds **all Counters** created by Transport, Archive and Cluster |
 | `loss-report.dat` | Aeron Transport | transient | records any message loss |
-| log buffer files (one per stream: log, ingress, egress, consensus, control request/response ...) | Aeron Transport | transient | log buffers for each stream of messages; low-level structure covered in the Log Buffers page; high-level use by Cluster in the Detailed Overview |
+| Publication and Image log buffers | Media Driver | transient | One log buffer per underlying publication or Image, allocated by registration or correlation id. Multiple buffers can share a stream id. |
 | Log Recording (Segment files) | Archive | **persists across restarts** | the Raft Log: the single sequence of messages the cluster processes. Large recordings split into multiple **Segment files** so oldest parts can be archived/removed |
 | Snapshot Recordings (e.g. `snapshot1`, `snapshot2`) | Archive | persists | one Recording per Consensus Module snapshot and **one per Clustered Service** per snapshot; a snapshot = set of Recordings at the same Log position |
 | `archive.catalog` | Archive | persists | Archive catalog of Recordings (described in the Archive Files page, outside this chapter) |
 | `archive-mark.dat` | Archive | persists | Archive mark file (see Archive Files page) |
-| `cluster-mark.dat` | Consensus Module | mark file | stops a second CM starting in the same `clusterDir`; holds cluster metadata + distinct error log |
+| `cluster-mark.dat` | Consensus Module | mark file | blocks a second CM from opening the live mark-file path and holds cluster metadata and the distinct error log |
 | `recording.log` | Consensus Module | persists | cluster's index into the Recordings it created in the Archive |
-| `node-state.dat` | Consensus Module | persists | node-specific data that **cannot be stored in a snapshot** (because snapshots are identical across all nodes) |
+| `node-state.dat` | Consensus Module | persists | Node-local election state, including the persisted candidate term. |
 | `cluster-mark-service-<serviceId>.dat` | Clustered Service | mark file | e.g. `cluster-mark-service-0.dat`; one per service (ids 0,1,2,...); same structure as `cluster-mark.dat` |
 
 ### 2.2 Aeron Transport files (grey boxes in the diagram)
@@ -181,9 +181,9 @@ Diagram elements (from the figure): Clustered Service; Consensus Module; IPC str
 
 ### 2.4 Consensus Module directory (`clusterDir`)
 
-Location is set by the **`clusterDir`** configuration on the **ConsensusModule Context** (Cluster Tutorial https://github.com/aeron-io/aeron/wiki/Cluster-Tutorial#424-consensus-module). Three files are created there [src: aeron-cluster/cluster-files]:
+The ConsensusModule Context sets `clusterDir` for `recording.log` and `node-state.dat`. The mark file uses the configured mark directory, which defaults to `clusterDir`. A separate directory leaves a `cluster-mark.lnk` in `clusterDir`. [official: ConsensusModule.java:1588–1591,1664–1675 @1.47.0]
 
-1. `cluster-mark.dat` - mark file; stops a second instance of the Consensus Module starting in the same `clusterDir`; stores metadata about the cluster and a distinct error log.
+1. `cluster-mark.dat` in the mark directory, linked from `clusterDir` when the two directories differ. The mark file records liveness, metadata and errors.
 2. `recording.log` - the cluster's index into the Recordings it created in the Archive.
 3. `node-state.dat` - node-specific election state kept independently of the shared snapshot contents.
 
@@ -222,7 +222,7 @@ A mark file for the Consensus Module with **two sections**:
 | **Section 1 - header / cluster info** | includes the **'mark' activity timestamp**; the **control channel**, the **Consensus Module stream id** and the **Service stream id** - these identify the **IPC channels between the Consensus Module and Clustered Service** and are **read by ClusterTool** so it can also connect to the Consensus Module. Full contents are defined by **`MarkFileHeader`** in `aeron-cluster-mark-codecs.xml` (https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/resources/cluster/aeron-cluster-mark-codecs.xml#L34) |
 | **Section 2 - error log** | a buffer wrapped with a **`DistinctErrorLog`** (https://github.com/aeron-io/agrona/blob/master/agrona/src/main/java/org/agrona/concurrent/errors/DistinctErrorLog.java) - the same type used in Aeron Transport's `cnc.dat`. Any errors that occur within Aeron Cluster are recorded there |
 
-Usage: used the same way as the Archive's mark file - to **stop a second instance of Aeron Cluster starting with the same cluster directory**. **Multiple cluster instances can run on one machine by using different cluster directories.**
+A live mark file blocks a second CM from opening the same file. Configure distinct cluster directories and mark paths for independent instances.
 
 #### 2.4.2 `recording.log`
 
@@ -311,7 +311,7 @@ NodeStateFile holds local persistent election state. Its candidateTermId is the 
 
 ### 2.5 Clustered Service directory
 
-Location set by the **`clusterDir`** configuration on the **ClusteredServiceContainer Context** (https://github.com/aeron-io/aeron/wiki/Cluster-Tutorial#425-clustered-service-container). In the tutorial both Consensus Module and Clustered Service Contexts use the **same `cluster` directory**, but **they can be different**.
+The service Context’s `markFileDir` defaults to its `clusterDir`. When they differ, the service creates a mark-file link in `clusterDir`. The tutorial gives the CM and service the same cluster directory, and their contexts can use separate directories.
 
 `cluster-mark-service-0.dat`: mark file for the first Clustered Service, where `0` is the **service id**. With more than one service there is a mark file each (**service ids 0, 1, 2, etc.**). **Same structure as `cluster-mark.dat`** (header incl. channel/stream ids, then DistinctErrorLog). [src: aeron-cluster/cluster-files]
 
@@ -323,7 +323,7 @@ Location set by the **`clusterDir`** configuration on the **ClusteredServiceCont
 
 [official: AeronCounters.java; ClusterCounters.java; ClusterControl.java; ConsensusModule.java; Cluster.java; ElectionState.java @1.47.0]
 
-Counter key = int32 clusterId (container counters: clusterId int32 + serviceId int32). Label = `<name> - clusterId=<n>` (+ ` serviceId=<n>`), versioned ones (errors counters) append ` version=x commit=y`.
+Many cluster counters start their key with i32 clusterId, followed by i32 serviceId for service-specific counters. RecoveryState (type 204) has three i64 fields for term, log position, and timestamp, then clusterId at byte 24, service count, and snapshot ids. Read each counter by its type-specific key layout. [official: ClusterCounters.java; RecoveryState.java:74–94,111–149 @1.47.0]
 
 | type id | constant | label (base name) |
 |---|---|---|
@@ -413,7 +413,7 @@ An important counter for Cluster is the **AppendPosition** counter. It is **crea
 
 ### 3.4 Tool: AeronStat
 
-`AeronStat` is the tool for printing Counter values. Output contains the Counters of Aeron Transport, Archive and Cluster, **displayed in creation order**. Command line used (verbatim) [src: aeron-cluster/counters]:
+`AeronStat` prints allocated Transport, Archive and Cluster counters in counter slot order. Freed slots can be reused, so slot order does not preserve allocation chronology. [official: AeronStat.java:210; Agrona CountersReader and CountersManager]
 
 ```
 ADD_OPENS="--add-opens java.base/jdk.internal.misc=ALL-UNNAMED --add-opens java.base/java.util.zip=ALL-UNNAMED"
@@ -645,7 +645,7 @@ Commands/output named in the cluster pages:
 | sort-recording-log | reorder entries to match in-memory order |
 | seed-recording-log-from-snapshot | new recording log from latest valid snapshot (term base/log positions zero; old saved as recording.log.bak) |
 | errors | prints Aeron and cluster component error logs |
-| list-members | leader memberId, active and passive members |
+| list-members | Shows responding member, leader and active member data. The 1.47.0 OSS sender supplies an empty passive-member group. |
 | backup-query `[delay]` | get or set time of next backup query |
 | invalidate-latest-snapshot | mark latest snapshot invalid so previous loads |
 | snapshot | triggers snapshot on leader |
@@ -653,7 +653,7 @@ Commands/output named in the cluster pages:
 | shutdown | orderly stop with snapshot |
 | abort | stop without snapshot |
 | describe-latest-cm-snapshot | contents of latest valid CM snapshot |
-| is-leader | exit code 0 if leader (active leader in closed election), 1 if not, -1 if no mark file |
+| is-leader | Checks LEADER role and CLOSED election counters by type. Exit status is 0 for a match, 1 when the test fails, or −1 for a missing mark file. [official: ClusterToolOperator.java:444–467 @1.47.0] |
 System props: `aeron.cluster.tool.timeout` (default 0), `aeron.cluster.tool.delay`, `aeron.cluster.tool.replay.channel` (default aeron:ipc), `aeron.cluster.tool.replay.stream.id` (default 103).
 
 The `standby-snapshot` name appears in the 1.47.0 usage comment. It is absent from the registered ClusterTool command map.
@@ -690,7 +690,7 @@ StandbySnapshotReplicator and NodeControl are present on the open-source member.
 
 | Symptom | Where to look |
 |---|---|
-| Second CM refuses to start | same `clusterDir` -> `cluster-mark.dat` mark file in use; use a different `clusterDir` per instance |
+| Second CM refuses to start | Check the activity timestamp at the configured mark-file path. Give independent instances distinct cluster directories and mark paths. |
 | Which recording is the Log / latest snapshot | `ClusterTool recording-log` / `recording.log` |
 | Cluster errors | `Cluster Errors` counter (id 55 in the sample) and the DistinctErrorLog in `cluster-mark.dat`; service errors in `cluster-mark-service-<id>.dat` and `Cluster Container Errors` |
 | Client session timeouts | `Cluster timed out client count`; make sure clients poll Egress and keepalive |
@@ -707,21 +707,21 @@ StandbySnapshotReplicator and NodeControl are present on the open-source member.
 2. **What happens if a client connects to a follower?** REDIRECT gives the leader member id and endpoint map. The client keeps a publication already created for that leader or creates one, closes other publications, and returns to AWAIT_PUBLICATION_CONNECTED.
 3. **What are the AsyncConnect states in order?** CREATE_EGRESS_SUBSCRIPTION, CREATE_INGRESS_PUBLICATIONS, AWAIT_PUBLICATION_CONNECTED, SEND_MESSAGE, POLL_RESPONSE, CONCLUDE_CONNECT, DONE. A challenge returns to SEND_MESSAGE; a redirect returns to AWAIT_PUBLICATION_CONNECTED.
 4. **Which SessionEvent EventCodes does the client handle?** `OK` (-> CONCLUDE_CONNECT), `AUTHENTICATION_REJECTED` and `ERROR` (throw an exception), `REDIRECT` (reconnect to the leader).
-5. **What values does a successful connect return?** `clusterSessionId` (to be included in all Ingress messages), `leadershipTermId`, `leaderMemberId`; plus the Ingress Publication and Egress Subscription inside the `AeronCluster`.
+5. **What values does a successful connect return?** The AeronCluster instance holds clusterSessionId, leadershipTermId, leaderMemberId, the ingress publication, and the egress subscription.
 6. **What happens to the Ingress publications to followers?** Redirect retains or creates the leader publication and closes the others. A successful CONCLUDE_CONNECT also closes any remaining unused publications.
-7. **How many Ingress publications does a client create?** One per cluster member if the Ingress channel is unicast (from `ingressEndpoints`), one if multicast.
+7. **How many ingress publications does a client create?** With a UDP endpoint map it tries one per listed member. Without a map it creates one on the configured channel, including fixed-address UDP or IPC.
 8. **Exclusive or concurrent Ingress publications?** Default `ExclusivePublication`; can be configured to `ConcurrentPublication` so several threads can publish.
 9. **What is the format of the ingress endpoints string?** `0=<host>:<port>,1=<host>:<port>,2=<host>:<port>` where the ports are the members' **Ingress** ports.
 10. **What does egress channel port 0 mean?** `aeron:udp?endpoint=<client host>:0` makes the client use an ephemeral port; AWAIT_PUBLICATION_CONNECTED resolves the actual port and it is sent to the cluster in the `SessionConnectRequest`. In the AeronStat sample the leader's egress `snd-channel`s target such resolved ports (localhost:50779, localhost:55122).
-11. **Why is `connect()` async?** So the caller can interleave other work between polls of `AsyncConnect`; with an AgentInvoker-driven Client Conductor, `connect()` invokes the invoker after each poll.
+11. **Which connect API can I poll?** `asyncConnect()` returns AsyncConnect for the caller to poll. `connect()` performs that polling synchronously and services the conductor invoker when configured.
 12. **Is authentication on by default?** No. The default CredentialsSupplier gives empty credentials and the default CM Authenticator is a no-op that marks every connection authenticated.
 13. **How does challenge-response work?** The CM Authenticator replies to the `SessionConnectRequest` with a `Challenge` on Egress; AsyncConnect in POLL_RESPONSE builds a `ChallengeResponse` from the `CredentialsSupplier`, moves to SEND_MESSAGE, and sends it.
 14. **What is EgressPoller?** A helper that parses and captures Egress message contents for AsyncConnect; it is used nowhere else.
 15. **How does a client avoid being timed out when idle?** Send keepalive messages via the AeronCluster API and poll Egress regularly. Timed-out sessions are counted by `Cluster timed out client count`.
 16. **Which files in a member persist across restarts?** Archive files (Log Recording segments, snapshot Recordings, `archive.catalog`, `archive-mark.dat`) and the CM files `recording.log`, `node-state.dat`, plus mark files. Transport files (`cnc.dat`, `loss-report.dat`, log buffers) are transient and deleted at Media Driver start.
 17. **What does `cnc.dat` contain for a cluster?** All Counters of Transport, Archive and Cluster.
-18. **What are the three files in the CM `clusterDir`?** `cluster-mark.dat`, `recording.log`, `node-state.dat`.
-19. **How does the CM stop two instances running in one dir?** The mark file `cluster-mark.dat` (same technique as Archive's mark file). Use different cluster directories to run several instances on one machine.
+18. **Where are the CM files?** `clusterDir` holds recording.log and node-state.dat. The mark file is in `markFileDir` (defaulting to `clusterDir`), with a link when configured separately.
+19. **What prevents a second CM from opening a live mark file?** The activity timestamp at the mark-file path. Independent instances use distinct cluster directories and mark paths.
 20. **What are the two sections of `cluster-mark.dat`?** (1) header (MarkFileHeader: activity timestamp, control channel, CM stream id, service stream id, ...) defined in `aeron-cluster-mark-codecs.xml`; (2) DistinctErrorLog error buffer.
 21. **Who reads `cluster-mark.dat` besides the CM?** ClusterTool, to learn the IPC control channel and the CM/service stream ids.
 22. **What is the service mark file called?** `cluster-mark-service-<serviceId>.dat`, e.g. `cluster-mark-service-0.dat`; same structure as `cluster-mark.dat`; one per service id (0,1,2...).
@@ -748,7 +748,7 @@ StandbySnapshotReplicator and NodeControl are present on the open-source member.
 43. **What does ClusterBackup do?** It copies snapshots and log data to a local Archive and maintains a local recording log for recovery.
 44. **Which AeronStat command prints counters once?** `java -cp aeron-all/build/libs/aeron-all-*.jar -Daeron.dir=<driver dir> ${ADD_OPENS} io.aeron.samples.AeronStat watch=false` with ADD_OPENS=`--add-opens java.base/jdk.internal.misc=ALL-UNNAMED --add-opens java.base/java.util.zip=ALL-UNNAMED`.
 45. **What are the Log channel parameters in the sample?** `aeron:udp?term-id=0|term-length=2m|tags=67,66|term-offset=0|control-mode=manual|ssc=false|init-term-id=0|alias=log` with 2 destinations (`mdc-num-dest: 2`), 2 flow-control receivers.
-46. **Where are Clustered Service files located?** In `clusterDir` of the ClusteredServiceContainer Context.
+46. **Where is a service mark file located?** It defaults to the service’s cluster directory. Set markFileDir to move the mark file and leave a link in clusterDir. [official: ClusteredServiceContainer.java:830–860 @1.47.0]
 
 ## Quick reference
 
@@ -756,7 +756,7 @@ StandbySnapshotReplicator and NodeControl are present on the open-source member.
 |---|---|
 | Client class | `io.aeron.cluster.client.AeronCluster` (Configuration, Context, AsyncConnect inner classes) |
 | Egress channel example | `aeron:udp?endpoint=<client host>:0` (0 = ephemeral, resolved and sent in SessionConnectRequest) |
-| Ingress channel | `aeron:udp` or multicast |
+| Ingress channel | UDP with an optional endpoint map. IPC ingress is opt-in (`aeron.cluster.ingress.ipc.allowed`) and leader-only. |
 | Ingress endpoints | `0=<host>:<port>,1=<host>:<port>,2=<host>:<port>` |
 | Default Ingress publication | ExclusivePublication (ConcurrentPublication configurable) |
 | AsyncConnect | CREATE_EGRESS_SUBSCRIPTION (−1), CREATE_INGRESS_PUBLICATIONS (0), AWAIT_PUBLICATION_CONNECTED (1), SEND_MESSAGE (2), POLL_RESPONSE (3), CONCLUDE_CONNECT (4), DONE (5) |
@@ -764,8 +764,8 @@ StandbySnapshotReplicator and NodeControl are present on the open-source member.
 | Connect result | clusterSessionId, leadershipTermId, leaderMemberId |
 | Auto-reconnect | No (follows leader changes only) |
 | Auth default | off; empty CredentialsSupplier; no-op Authenticator |
-| CM files in clusterDir | cluster-mark.dat, recording.log, node-state.dat |
-| Service files | cluster-mark-service-<id>.dat |
+| CM files | recording.log and node-state.dat in clusterDir. cluster-mark.dat in markFileDir, with a link in clusterDir when separate. |
+| Service mark file | cluster-mark-service-<id>.dat in markFileDir (defaults to clusterDir) |
 | Transient files | cnc.dat, loss-report.dat, log buffers (deleted at Media Driver start) |
 | Persistent | Archive Recordings (log segments, snapshots), archive.catalog, archive-mark.dat |
 | recording.log fields | recordingId, leadershipTermId, termBaseLogPosition, logPosition, timestamp, serviceId, type, isValid, entryIndex |

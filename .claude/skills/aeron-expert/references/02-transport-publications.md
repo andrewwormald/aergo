@@ -62,7 +62,7 @@ This section is the single catalogue of every counter named by the six pages. Po
 | Counter | Meaning | Written by | Used as input? |
 |---|---|---|---|
 | `pub-pos` | Publisher position: position after the last Frame written (absolute bytes). Set by the Driver Conductor to the current tail counter (TC0 in the examples; the active term's tail) in the background. | Driver Conductor (tail counters are advanced by the application) | NO - "recorded in the cnc.dat file for info, but is not used as input into anything". Just easier than digging out the tail counter. |
-| `pub-lmt` | Publisher limit = max position the publisher may write to. If publishing a message would take `pub-pos` beyond `pub-lmt`, message is not added and `BACK_PRESSURED` (or `NOT_CONNECTED`) is returned. | Driver Conductor (`NetworkPublication`/`IpcPublication` update step) | YES - checked by client on offer/tryClaim. |
+| `pub-lmt` | Publisher admission limit. The client compares the starting position with this limit. A successful offer can advance beyond it when the reserved frames cross the limit. | Driver Conductor | Client offer and tryClaim |
 
 ### 1.2 Sending-side counters (network publications only; no `snd-*` for IPC)
 
@@ -101,14 +101,14 @@ This section is the single catalogue of every counter named by the six pages. Po
 | Limit | Formula | Who computes |
 |---|---|---|
 | `snd-lmt` (network) | output of the flow-control algorithm (e.g. `UnicastFlowControl`) fed with `min(sub-pos)` and `receiverWindowLength` from the latest SM (`min(sub-pos) + receiverWindowLength` is the plain unicast intent (DERIVED); source only says "puts ... into a flow control algorithm ... sets snd-lmt to the result") | Sender thread on SM receipt |
-| `pub-lmt` (network, connected) | `min(snd-pos, spy positions...) + termWindowLength`, applied when above the current limit | Driver Conductor |
-| `pub-lmt` (network, `hasReceivers == false`) | `snd-pos` (no room to publish) | Driver Conductor |
+| `pub-lmt` (network, required receivers or simulated connections with a spy) | `min(snd-pos, spy positions...) + termWindowLength`, applied when above the current limit | Driver Conductor |
+| `pub-lmt` (network, neither connection condition met) | `snd-pos` (no room to publish) | Driver Conductor |
 | `pub-lmt` (IPC, connected) | `min(sub-pos) + termWindowLength`, applied when above the trip limit; then the trip limit is raised by a further eighth of the window | Driver Conductor |
 | `receiverWindowLength` in SM | Default: `Configuration.INITIAL_WINDOW_LENGTH_DEFAULT` = **128 KB**, or **half a term length, whichever is smallest**, unless overridden | Receiver / PublicationImage |
 | Image clean position | `min(sub-pos) - termLength` | Driver Conductor (receiver side) |
-| Network publication clean position | `snd-pos - termBufferLength` | Driver Conductor (sender side) |
+| Network publication clean position | Minimum of sender and participating local spy positions, minus one term. Without participating spies, the bound is `snd-pos - termBufferLength`. | Driver Conductor (sender side) |
 | IPC publication clean position | up to `min(sub-pos)` (more aggressive) | Driver Conductor |
-| Conductor rebuild walk start | `max(sub-pos)` across subscriptions of the image | Driver Conductor |
+| Conductor rebuild walk start | Maximum of the previous rebuild position and the highest subscriber position | Driver Conductor |
 | Join position | New receiver Image uses SETUP position; an additional subscription joins an existing image at the minimum of rebuild and subscriber positions | Driver Conductor |
 
 Back-pressure chain (network): slow Subscriber -> low `min(sub-pos)` in SM -> `snd-lmt` doesn't advance -> `snd-pos` stuck -> `pub-lmt = snd-pos + termWindowLength` in this no-spy example stuck -> publisher gets `BACK_PRESSURED`. "A slow Subscriber ultimately causes back-pressure on the publisher." [src: net/sending, ipc/send-recv] The Driver Conductor linking pub-lmt to snd-pos is what ties the ability to publish to the ability to send.
@@ -121,12 +121,12 @@ Back-pressure chain (network): slow Subscriber -> low `min(sub-pos)` in SM -> `s
 
 Sender side (`FlowControl` impls, selected by `fc=` URI or `aeron.unicast.flow.control.strategy` default `UnicastFlowControl`, `aeron.multicast.flow.control.strategy` default `MaxMulticastFlowControl`; `Configuration.java:420-437`):
 - unicast / `max`: `snd-lmt = max(snd-lmt, consumptionPosition + receiverWindowLength)` from the latest SM (`UnicastFlowControl.onStatusMessage`; `MaxMulticastFlowControl.java:89`, so the FASTEST receiver drives it). Never decreases. Max retransmit length multiple: unicast 16, max 4 windows.
-- `min` (`MinMulticastFlowControl`, `fc=min`): tracks each receiver (by receiverId) from SMs, drops receivers silent for receiver timeout (default 5 s) or EOS-flagged, `snd-lmt = max(snd-lmt, min over receivers of (position+window))`. `hasRequiredReceivers = receivers >= group min size`.
-- `tagged` (`fc=tagged,g:<tag>[/<minSize>],t:<timeout>`): as min, but only receivers whose SM carries a matching group tag (receiver `rgtag=` URI / `aeron.receiver.group.tag`; sender default `aeron.flow.control.group.tag`, min size `aeron.flow.control.group.min.size` default 0). If fewer than min-size receivers, sender limit is held (`return senderLimit`) and the publication is not "connected" (`isConnected` requires `flowControl.hasRequiredReceivers()`). Legacy `PreferredMulticastFlowControl` (ASF 0xFFFFFFFFFFFFFFFF, `aeron.PreferredMulticastFlowControl.asf`).
+- `min` tracks each receiver’s advertised position plus window and removes stale or EOS receivers. On status messages, it holds the current limit until the group minimum is met, then uses the greater of the current limit and the tracked minimum. With an empty eligible group it uses the incoming status message’s position plus window for that comparison. On idle, a nonempty eligible group can reduce the limit to the tracked minimum, subject to the temporary setup limit. [official: AbstractMinMulticastFlowControl.java:158–191,241–291 @1.44.0]
+- `tagged` uses the same limit and idle rules for receivers whose status message has the matching group tag. Configure it via `fc=tagged,g:<tag>[/<minSize>],t:<timeout>`. The receiving URI uses `rgtag=` or `aeron.receiver.group.tag`; the sender defaults come from `aeron.flow.control.group.tag` and `aeron.flow.control.group.min.size` (0). The required-receiver count participates in the publication connection check.
 
 Receiver side congestion control (`aeron.CongestionControl.supplier`, URI `cc=`; default `DefaultCongestionControlSupplier`):
 - `static` (default, `StaticWindowCongestionControl`): window fixed = `min(rcv-wnd or initialWindowLength, termLength/2)`, never measures RTT.
-- `cubic` (`CubicCongestionControl`, `ext/`): C=0.4, B=0.2, INITCWND=10 MTUs (cwnd counted in MTUs, window = cwnd*mtu, max = receiver window/mtu), on loss: `w_max=cwnd; k=cbrt(w_max*B/C); cwnd=max(1,cwnd*(1-B))` and force SM; otherwise every `windowUpdateTimeout` (= RTT, initial 100 us): `cwnd=min(maxCwnd, w_max + C*(t-k)^3)`; optional TCP mode (`aeron.CubicCongestionControl.tcpMode`); RTT measurement optional (`aeron.CubicCongestionControl.measureRtt`, initial RTT `aeron.CubicCongestionControl.initialRtt` 100 us; RTT timeout = 4*RTT). Counter `rcv-cc-cubic-rtt`; window indicator counter.
+- `cubic` measures its window in MTUs, with `maxCwnd = receiverWindowLength / MTU` and `cwnd = min(10, maxCwnd)` initially. On loss it sets `w_max = cwnd`, computes `K = cbrt(w_max × 0.2 / 0.4)`, reduces the window to `max(1, floor(cwnd × 0.8))`, and forces a status message. Growth follows the cubic curve with optional TCP mode. The window-update interval stays at the configured initial RTT (100 µs by default). RTT probes are optional; their timeout is four times the greater of the measured and initial RTT. [official: CubicCongestionControl.java:122–135,197–202,218–251 @1.44.0]
 
 ## 2. Client <-> driver command and event sequence (CnC protocol as seen in these pages)
 
@@ -287,9 +287,9 @@ What this is: An IPC publication (`aeron:ipc` channel) is a "subset of Network P
 | Setup frames | SETUP every 100 ms, SM, NAK, RTTM | none |
 | Counters | pub-pos, pub-lmt, snd-pos, snd-lmt, snd-bpe; rcv-pos, rcv-hwm; sub-pos; rcv-channel | pub-pos, pub-lmt; sub-pos |
 | Log buffers | publications/N.logbuffer + images/M.logbuffer | publications/N.logbuffer only (Subscription reads it directly) |
-| pub-lmt | `snd-pos + termWindowLength` | `min(sub-pos) + termWindowLength` |
-| Cleaning | up to `snd-pos - termBufferLength` (retain a term for retransmits); Image cleaned independently to `min(sub-pos) - termLength` | up to `min(sub-pos)` (more aggressive) |
-| `isConnected` set by | Sender on SM receipt (cleared by timeout/disconnect) | Driver Conductor when linking Subscription |
+| pub-lmt | `min(snd-pos, participating spy positions) + termWindowLength` when eligible | `min(sub-pos) + termWindowLength` |
+| Cleaning | up to the minimum sender/participating-spy position minus one term (retain a term for retransmits). Image cleaned independently to `min(sub-pos) - termLength` | up to `min(sub-pos)` (more aggressive) |
+| `isConnected` set by | Driver uses receiver requirements or configured simulated connections with a spy | Driver Conductor when linking Subscription |
 | Retransmit/NAK | yes | n/a |
 
 IPC sending/receiving: "pretty much like a Network Publication, without the network parts... no weird gotchas": read the network sending/receiving sections and remove the Sender, the Receiver, Status Messages, all `snd-*` and all `rcv-*` counters. [src: ipc/send-recv]
@@ -327,11 +327,11 @@ After the first SM: Publication is connected, `snd-lmt` has room, but the applic
 ### 5.4 Driver Conductor updates publisher counters
 Each Conductor duty cycle, for each NetworkPublication:
 1. `pub-pos = TC0` (current tail counter; the app advances the tail, the conductor republishes it as `pub-pos` in the background).
-2. If `isConnected` (hasReceivers): `pub-lmt = min(snd-pos, spy positions...) + termWindowLength` when the candidate limit exceeds the current limit. As the Sender advances, so does publisher's limit. Now app can write `pub-pos..pub-lmt`, Sender can send `snd-pos..snd-lmt`.
+2. When the required receivers are present or spies simulate a connection with at least one spy: `pub-lmt = min(snd-pos, spy positions...) + termWindowLength` when the candidate limit exceeds the current limit. As the Sender advances, so does publisher's limit. An offer can start below pub-lmt and end above it. The sender limits transmission using snd-lmt.
 3. Also cleans old data (see 5.9).
 
 ### 5.5 Application publishes
-1. Publication **bumps the tail counter by the whole message length** (accounting for fragmentation, DATA frame header, alignment) to reserve space **before writing**. With a `ConcurrentPublication`, multiple threads bump with a **CAS**; the tail counter coordinates multiple writers. After the CAS the space is reserved; another thread can immediately reserve the next slot; writing happens in parallel, publishers wait only for the CAS.
+1. The publication reserves space for the whole aligned message, including headers and fragmentation. Concurrent writers use atomic fetch-and-add on the active raw tail. The exclusive writer tracks its term offset locally and updates the tail with an ordered write.
 2. For each fragment in turn: write the **frame header with a NEGATIVE frame length**, then the fragment body, then **rewrite the length as positive** (this publishes the frame).
 3. Consumers (Sender for network; Subscription for IPC) treat a **positive frame length as the signal that a frame is completely written**. They cannot use the tail counter or `pub-pos` since those indicate reserved space only.
 
@@ -356,16 +356,16 @@ At some point the Receiver sends another SM with new `min(sub-pos)` and `receive
 
 ### 5.9 Cleaning (sender side)
 - Driver Conductor zeroes old data to prepare the buffer for reuse when Terms rotate.
-- Network Publications clean up to **`snd-pos - termBufferLength`**: leaves a term's worth behind `snd-pos` so retransmits of up to a whole term in the past are possible.
+- A network publication cleans to the minimum of the sender and all spy positions minus one term while it has the required receivers or a spy simulates connection. If it is ineligible and the driver reduces the publisher limit, it cleans through sender position minus one term. The no-spy case uses the sender position. [official: NetworkPublication.java:666–703 @1.44.0]
 - Cleaning need not stop at a frame boundary, so the first non-zero bytes in a log buffer are unlikely to be a Frame header.
 - NOT done as "wear one, wash one, dry one" (clean one term while using another); now "smaller, more frequent cleans". That is why much of a log buffer file is zeros when debugging.
 - Publication and Image log buffers are cleaned at different rates, so oldest messages in one may already be zeroed in the other. [log-buffers page]
 
 ### 5.10 Sender-side disconnect (receiver silent or restarted)
-Timers: **connection timeout = 5 seconds** (last SM); Driver Conductor timer checks **once per second**.
+This example assumes that spies do not simulate a connection. The connection timeout is 5 seconds since the last SM. The default Conductor timer interval is one second.
 1. While servicing each NetworkPublication to send data, the Publication checks if time since the last SM > **5 s**. If so it sets `hasReceivers = false`.
-2. On its next `pub-pos`/`pub-lmt` update the conductor sees `hasReceivers == false` and sets **`pub-lmt = snd-pos`** (no more room for the client to publish).
-3. Once per second the Driver Conductor checks timers on resources including NetworkPublications; if `hasReceivers` is false the Publication sets its `isConnected` flag false and `isConnected=false` in the log buffer metadata.
+2. When neither the required receiver nor the simulated spy condition holds, the Conductor lowers pub-lmt to snd-pos if the existing limit is higher (no more room for the client to publish).
+3. At its resource check, the Conductor updates the publication’s connected flag and log metadata from those same conditions.
 4. Client's next write finds no space due to `pub-lmt` and checks why: still connected => `BACK_PRESSURED`; else `NOT_CONNECTED`.
 5. The client may keep trying (always fails). If the receiver reconnects, the SM it sends increases `pub-lmt`, giving room, re-establishing the connection.
 
@@ -408,7 +408,7 @@ What this is: The Receiver rebuilds an Image log buffer by copying packets to th
 
 ### 6.5 Driver Conductor duty on an Image
 1. Check rebuild status/gaps: walk `rcv-pos` forward frame by frame until reaching `rcv-hwm` or a gap (missing frames).
-2. Optimisation: Subscriptions walk the same frames, so the walk **starts from `max(sub-pos)`** across the Image's Subscriptions; sets `rcv-pos` to where it reaches.
+2. Start at the maximum of the current rebuild position and the highest subscriber position. The loss detector scans forward from there and the conductor advances rebuild progress. [official: PublicationImage.java:509–538 @1.44.0]
 3. If `rcv-pos != rcv-hwm` a gap exists: remember it with a **deadline time**. If still present when the deadline passes: copy gap info into the Image **and write an entry in `loss-report.dat`**. The Receiver is responsible for checking each Image for gap info and sending the **NAK**. The default initial unicast delay is 100 µs and the repeat delay is 10 ms.
 4. If no gaps: `rcv-pos = rcv-hwm`.
 5. If the slowest Subscription `min(sub-pos)` advanced beyond some threshold (typically beyond a quarter of the window; a changed window or a forced update can also schedule an SM): (a) clean the log buffer to `min(sub-pos) - termLength` (retaining a Term of data behind the slowest Subscription) and (b) schedule the next SM: store `min(sub-pos)` and `windowLength` in the Image for the Receiver to pick up and send.
@@ -425,12 +425,12 @@ What this is: The Receiver rebuilds an Image log buffer by copying packets to th
 An active image begins draining when all tracked transports signal EOS and the rebuilt position reaches the high-water mark. A closed receive endpoint and packet-liveness timeout also lead to deactivation. The default image liveness timeout is 10 s. [official: PublicationImage.java:440–476,645–675,840–870 @1.44.0]
 Steps:
 1. When the Receiver services each PublicationImage it first checks whether it is still connected.
-2. On becoming disconnected: PublicationImage is removed from the channel endpoint (can't receive more) and put into **DRAINING** state - lets Subscriptions read remaining messages. "Once in this state, there's no going back."
+2. Packet-liveness expiry or endpoint closure removes the image from packet dispatch before it is deactivated. Clean EOS follows a different path. Once all tracked transports signal EOS and rebuild reaches the high-water mark, the image enters DRAINING and can remain in dispatch while the receiver services it. [official: DataPacketDispatcher.java:236–259; PublicationImage.java:647–671 @1.44.0]
 3. Once per second the DriverConductor checks timers on resources including PublicationImages. When the Image is drained (all Subscriptions read all remaining messages) **and** has been in DRAINING for at least **five times the configured SM timeout (1 s with the 200 ms default)**, it moves to **LINGER**.
 4. On DRAINING -> LINGER the DriverConductor messages the ClientConductor that the Image is no longer available => `UnavailableImageHandler` is called by the ClientConductor on any Subscription having one.
 5. The client may still poll the Subscription; returns nothing (unless another sender's PublicationImage is linked). If the sender reconnects with a new SETUP, a **new PublicationImage** is added and linked, and the Subscription resumes.
 
-State sequence: INIT → ACTIVE → DRAINING → LINGER → DONE. The Receiver activates the new image. During DRAINING it sends SMs with EOS set. LINGER finishes when no subscribers remain or the liveness timeout elapses in that state.
+State sequence: INIT → ACTIVE → DRAINING → LINGER → DONE. A draining image still serviced by the receiver can publish EOS status messages until removal. LINGER finishes when no subscribers remain or the image liveness timeout elapses.
 
 ### 6.8 State/timeout table (all values from the pages)
 
@@ -521,7 +521,7 @@ An MDC publication is in either **dynamic** or **manual** mode. Three intended d
 - Safe because messages from Channel 2 at a given position are **identical** to the originals on Channel 1 at that position, so no conflicting content.
 - Merge algorithm:
   1. Subscription starts with only Channel 2 as a destination and consumes messages faster than live progresses.
-  2. When the Channel 2 position is within **1/4 of a term length** of the live messages, the live Channel 1 destination is added; both channels write into the Image. Channel 2 writes earlier positions than Channel 1.
+  2. When the Channel 2 position is within **min(term length / 4, 32 MiB)** of the recording position target, the live Channel 1 destination is added; both channels write into the Image. Channel 2 writes earlier positions than Channel 1.
   3. Eventually Channel 2 messages meet the start of Channel 1 messages; then the Channel 2 destination is removed, leaving only live Channel 1.
 
 ---
@@ -530,11 +530,11 @@ An MDC publication is in either **dynamic** or **manual** mode. Three intended d
 
 (Composite of the above; each step already sourced.)
 1. App `offer()`/`tryClaim()`: checks `pub-lmt` vs `pub-pos` (+`isConnected`) -> BACK_PRESSURED / NOT_CONNECTED or proceeds.
-2. Publication CAS-bumps the tail counter (TermId|TermOffset in one 64-bit tail), writes header with negative length, body, then positive length.
+2. A concurrent publication reserves aligned bytes with atomic fetch-and-add on the raw tail. An exclusive publication advances its local position and updates the tail with ordered writes. The writer publishes the positive frame length after writing the body.
 3. Driver Conductor: `pub-pos = tail`; `pub-lmt = snd-pos + termWindowLength` in this no-spy example.
 4. Sender: reads frame lengths from `snd-pos`; packs contiguous whole frames up to MTU/term end/`snd-lmt`; sends one UDP packet; sets `snd-pos`; on the first limit encounter after a successful send: increment `snd-bpe` and `SENDER_FLOW_CONTROL_LIMITS`; if idle: heartbeat.
 5. Receiver: finds Image by StreamId+SessionId; copies the packet to TermId/TermOffset position; `rcv-hwm` = highest written.
-6. Conductor (receiver side): walks from `max(sub-pos)` to set `rcv-pos`; records gaps with deadline -> loss-report.dat + gap info in Image; cleans to `min(sub-pos)-termLength`; schedules SM with `min(sub-pos)` + window.
+6. The receiver-side conductor starts the rebuild scan at the greater of its existing rebuild position and the largest subscriber position. It records timed-out gaps, cleans old data, and schedules status messages.
 7. Receiver: sends NAK if requested; sends SM if scheduled.
 8. Sender: gets SM -> flow control -> `snd-lmt`; gets NAK -> retransmits.
 9. Subscription `poll()`: reads at `sub-pos`; positive length => deliver DATA, skip PAD; updates `sub-pos`.
@@ -605,13 +605,13 @@ An untethered subscription goes ACTIVE → LINGER → RESTING → ACTIVE as the 
 21. **How does the Sender decide what goes in a packet?** Walks frame lengths from `snd-pos` (aligned to 32 bytes) until zero/negative length, end of term, `snd-lmt`, or max MTU; sends contiguous whole frames in one UDP packet. [net/sending]
 22. **What increments `SHORT_SENDS`?** Failure to send a complete packet. [net/sending]
 23. **What does the Sender do when it has nothing to send?** After initial connection it sends a heartbeat after 100 ms without data or another heartbeat.
-24. **How far back is a network publication cleaned?** To `snd-pos - termBufferLength`, so a whole term is available for retransmits; not necessarily on a frame boundary. [net/sending]
+24. **How far back is a network publication cleaned?** The bound is the minimum of sender and participating spy positions minus a term, retaining data for retransmits. [official: NetworkPublication.java:677–702 @1.44.0]
 25. **How does the Image clean?** To `min(sub-pos) - termLength`, independent of the Publication buffer (so the oldest message in the two can differ). [net/receiving, log-buffers]
 26. **How does IPC cleaning differ?** More aggressive: up to `min(sub-pos)`, as there is no retransmit need. [ipc/send-recv]
-27. **How does the sender detect receiver loss and what are the numbers?** If the last SM is older than 5 s, `hasReceivers=false`; conductor sets `pub-lmt = snd-pos`; on its once-per-second timer pass sets `isConnected=false` (also in metadata). Client sees NOT_CONNECTED. A returning SM raises `pub-lmt` and reconnects. [net/sending]
+27. **How does the sender detect receiver loss and what are the numbers?** The 5 s SM timeout clears `hasReceivers`. Without the required receivers or simulated spy connection, the driver lowers pub-lmt to snd-pos and clears the connected flag at its resource check.
 28. **How does the receiver detect sender loss?** It can drain after EOS on all tracked transports and a complete rebuild, on endpoint close, or after the configured packet liveness timeout. See §6.7.
 29. **What is the difference between `rcv-pos` and `rcv-hwm`?** `rcv-pos` is the highest contiguous (gap-free) position (readable up to there); `rcv-hwm` is the highest position seen including past gaps. If they differ there's a gap. [net/receiving]
-30. **Who updates `rcv-pos` and why not the Receiver?** The Driver Conductor, walking from `max(sub-pos)`; the Receiver is on the hot path and only updates `rcv-hwm`. [net/receiving]
+30. **Who updates `rcv-pos`?** The conductor advances it from the greater of the existing rebuild position and greatest subscriber position. The receiver updates `rcv-hwm` as packets arrive.
 31. **How are gaps turned into NAKs?** Conductor notes the gap with a deadline; if still present at the deadline it copies gap info into the Image and adds a `loss-report.dat` entry; the Receiver checks each Image for gap info and sends the NAK; the Sender retransmits; the retransmit is inserted at its position like any other packet. [net/receiving]
 32. **How does the Receiver handle out-of-order packets?** It copies each packet to the TermId/TermOffset position in its first frame header; no holding area. [net/receiving]
 33. **Why are PAD frames small on the wire?** Only the PAD header is sent; the zero payload is not transmitted; PAD is always at the end of a packet. [net/receiving]
@@ -635,17 +635,18 @@ An untethered subscription goes ACTIVE → LINGER → RESTING → ACTIVE as the 
 | Item | Value |
 |---|---|
 | SETUP interval | 100 ms |
-| Sender connection timeout (since last SM) | 5 s -> hasReceivers=false -> pub-lmt=snd-pos |
+| Sender connection timeout | 5 s since the last SM clears receiver presence. The driver reduces pub-lmt to snd-pos when neither receiver requirements nor the simulated spy condition is met. |
 | Conductor resource timer check | Every 1 s by default. Rechecks connection state and timeouts. |
 | Image liveness timeout | 10 s since last packet |
 | DRAINING → LINGER | Drained and five configured SM timeouts elapsed (1 s with the 200 ms default) |
 | Blocked tryClaim unblock | > 15 s -> PAD, UNBLOCKED_PUBLICATIONS++ |
 | Default receiver window | min(128 KB, termLength/2) |
 | Publication window | Half a term by default; configured positive window capped at half a term |
+| Offer position check | Java checks the starting position against pub-lmt. An accepted offer can end above the current limit. |
 | Network pub-lmt | `min(snd-pos, spy positions...) + termWindowLength` while eligible, otherwise reduced to `snd-pos` |
 | IPC pub-lmt | `min(sub-pos) + termWindowLength` on crossing the trip limit. With no subscribers, reduced to the consumer position. |
-| snd-lmt | flow control(min(sub-pos), receiverWindowLength) |
-| Publication clean point | Minimum sender/spy position minus term length, or sender position minus term length when disconnected. IPC cleans to minimum subscriber position or consumer position. |
+| snd-lmt | Flow-control strategy applied to receiver positions and windows; min/tagged can also lower the limit on idle. |
+| Publication clean point | Minimum sender and participating spy positions minus a term. The sender position supplies the bound when no spy participates. IPC cleans to minimum subscriber position or consumer position. |
 | Image clean point | `min(sub-pos) - termLength` |
 | Conductor rebuild start | max(current rebuild position, highest subscriber position) |
 | Tail counter | TermId in high 32, TermOffset in low 32; TC0 start 0x3ed00000000 for TermId 1005 |

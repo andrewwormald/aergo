@@ -28,7 +28,7 @@ What this is: The Aeron Files (https://theaeronfiles.com/, tagline "the truth is
 
 GitHub link convention in the Cluster section: when a reference is to a WHOLE FILE (to refer to a class), it links to the LATEST version (master); when it is to a SPECIFIC LINE NUMBER (to refer to a method), it links to that line in version **1.47.0**. [src: misc/change-log]
 
-Consequence for answers: Transport and Archive details may have drifted after late 2023; Cluster details are pinned to 1.47.0. Facts that changed: "dynamic join" was removed from Cluster in **1.41.0** (see glossary). Aeron Cluster supports only members that stay on the same host. [src: cluster pages, verified by grep; see chapters 04/06]
+Consequence for answers: Transport and Archive details may have drifted after late 2023; Cluster details are pinned to 1.47.0. Legacy dynamic join was deprecated in 1.41.0. The implementation is present in 1.42.0 and absent in 1.43.0. Aeron 1.47.0 removed remaining deprecated API. See the glossary and chapter 04.
 
 ### 1.3 Change log (complete)  [src: misc/change-log]
 | Date | Entry |
@@ -115,7 +115,7 @@ Terminology: an application is an **Aeron Client** (interchangeable terms). "Med
    - The **Consensus Module** contains the Raft algorithm and is "in charge": it controls how the member manages its Log, when it feeds Log entries to the state machine and how it interacts with other members.
    - The **State Machine** is isolated from the outside world and takes input ONLY from the Log (needed for determinism).
 5. **Cluster**: each member runs on a different machine; no separate process implements A and B. One member is elected **leader**, the rest are **followers**. The leader's Consensus Module receives client inputs and sequences them into its Log, and replicates the Log to followers via their Consensus Modules. A follower can reject a Log entry in some circumstances, e.g. if it believes it was sent from an old leader that has since been replaced.
-6. **Commit rule**: once the leader knows a MAJORITY of members have accepted a Log entry, it has consensus; the entry is **committed**. Committed entries are never lost and are safe to process (even through crashes/restarts or multiple leadership changes). Physical safety = the Log is on disk on a majority of members. Committing a new entry implicitly commits all earlier entries. Consensus Modules feed committed entries to their state machines; since state machines are deterministic, each member's state should be the same ("determinism is critical"). Outputs from the LEADER's state machine are sent to clients.
+6. **Commit rule**. The leader advances commit position to the position reached by a strict majority, including itself. Committing an entry covers the preceding prefix. A member reports Archive recording progress. Synchronous persistence depends on the Archive sync configuration. Each service consumes the committed log in order and must process it deterministically. The lead service sends egress to clients.
 7. **Aeron Cluster is an implementation of that theory** built with Transport and Archive, which "provide efficient alternatives to some of Raft's mechanics that don't affect how the overall algorithm works, so all the safety guarantees still hold."
 
 #### Step-by-step Aeron Cluster data flow (animation text)  [src: overview/aeron-cluster]
@@ -126,9 +126,9 @@ Terminology: an application is an **Aeron Client** (interchangeable terms). "Med
 | Replication | Followers have an Aeron Transport **subscription** to the leader's Log; new messages are replicated to them as the leader adds them. |
 | Recording | Each member uses Aeron Archive to record the Log: each new message is appended to the end of a file on disk - the **Log Recording**. |
 | AppendPosition | Followers send an **AppendPosition** message to the leader saying how much they have appended to disk. They need not be in sync; usually slightly different on a busy system. |
-| Consensus | The leader computes the position the **majority (at least half)** of members have on disk and sends it to followers: the **CommitPosition** (Raft's latest committed entry). If one member dies, this much data is guaranteed to be on at least one other member. (Diagram example: AppendPosition 4 / CommitPosition 4 on each member.) |
+| Consensus | The leader computes the position the **strict majority (more than half)** of members has recorded and sends it to followers as **CommitPosition**. The recorded prefix can be used in failover, with durable-write guarantees governed by the storage configuration. (Diagram example: AppendPosition 4 / CommitPosition 4 on each member.) |
 | Apply | Leader and followers process up to the CommitPosition, applying newly committed entries to their replicated state machines (your service). |
-| Egress | Services respond to clients via **Egress** channels. ONLY the leader's response gets through; followers' responses are silently dropped by Aeron Cluster. Followers act in the background for failover; one of them is guaranteed to have data up to the CommitPosition on disk and can become the new leader automatically. |
+| Egress | Services respond to clients via **Egress** channels. ONLY the leader's response gets through; followers' responses are silently dropped by Aeron Cluster. Followers act in the background for failover; an election can choose a new leader with an up-to-date log. |
 
 Per-member stack in the diagram (top to bottom): Clustered Service (your business logic and state) -> Aeron Cluster (Consensus Module) -> Aeron Archive -> Aeron Transport (Media Driver). Named artifacts in the diagram: `log`, `log recording`, `ingressA/ingressB`, `egressA/egressB`, per-member Leader / Follower 1 / Follower 2.
 
@@ -250,7 +250,7 @@ All entries were cross-checked against the site text; items that could not be ve
 - **ClusterSession** - Consensus Module's per-client session object. States: `INIT, CONNECTING, CONNECTED, CHALLENGED, AUTHENTICATED, REJECTED, OPEN, CLOSING, INVALID, CLOSED`.
 - **ClusterAction** - enum `SUSPEND, RESUME, SNAPSHOT, SHUTDOWN, ABORT, STANDBY_SNAPSHOT` (SHUTDOWN = snapshot then orderly shutdown; ABORT = orderly shutdown without snapshot).
 - **ClusterActionRequest** - Log message asking services to act (e.g. snapshot); the service replies with a ServiceAck.
-- **Cluster Control Toggle (counter) / ToggleState** - counter set by ClusterTool to a ClusterAction; values include INACTIVE (during INIT) and NEUTRAL (ready). A Node Control toggle is the per-node analogue (used to replicate standby snapshots).
+- **Cluster Control Toggle (counter) / ToggleState** — ClusterTool sets a `ClusterControl.ToggleState` in this counter. The log records supported actions using the separate `ClusterAction` wire enum. The node control toggle handles per-node operations such as standby snapshot replication.
 - **ClusterMarkFile (cluster-mark.dat)** - CM mark file: cluster info plus error log; timestamp refreshed once per second; blocks a second CM in the same dir. Per-service files: `cluster-mark-service-<id>.dat` (e.g. `cluster-mark-service-0.dat`).
 - **ClusterMember** - per-member record (endpoints, state, votes, logPosition, logLeadershipTermId, last-updated timestamp, catchup session id, Consensus Publication).
 - **ClusterTimeUnit** - enum `MILLIS, MICROS, NANOS` (cluster time defaults to milliseconds).
@@ -260,7 +260,7 @@ All entries were cross-checked against the site text; items that could not be ve
 - **ClusteredService / Clustered Service** - the user's deterministic state machine (interface `ClusteredService`) plus the supporting Aeron code; always runs on its own thread inside a `ClusteredServiceAgent` created by `ClusteredServiceContainer`.
 - **CloseReason** - enum `CLIENT_ACTION, SERVICE_ACTION, TIMEOUT` (NULL_VAL when OPEN, per snapshot page).
 - **cnc.dat** - Media Driver command-and-control file (command/response ring buffers, counters, ...). Transient: recreated on each Media Driver start (ch. 01).
-- **Committed entry** - Log entry confirmed on disk on a majority of members; safe to process; never lost.
+- **Committed entry** — entry in the prefix covered by the leader’s quorum-derived commit position. See chapter 04 for how Archive recording and sync settings affect persistence.
 - **CommitPosition (message)** - leader -> followers: the quorum (commit) position; sent on change or on the leader heartbeat interval (200 ms).
 - **commit-pos Counter** - set by the Consensus Module to the commit position; the Clustered Service's read bound.
 - **CompositeAgent** - several Agents serviced by one AgentRunner thread.
@@ -281,7 +281,7 @@ All entries were cross-checked against the site text; items that could not be ve
 - **Determinism** - same Log input must yield identical output/state in the Clustered Service.
 - **Deterministic state machine** - same inputs in same order always produce the same state and outputs (calculator example: 8, x5, +2, = -> 42).
 - **DirectBufferVector** - buffer vector used by `offer(DirectBufferVector[])`.
-- **Dynamic join** - removed member-join mechanism (removed in **1.41.0**; messages remain in the schema but are ignored). Members must stay on the same host.
+- **Dynamic join** — legacy membership mechanism deprecated in 1.41.0. It still ran in 1.42.0, was absent in 1.43.0, and additional deprecated API was removed in 1.47.0. [Aeron release notes](https://github.com/aeron-io/aeron/releases/tag/1.47.0)
 - **DistinctErrorLog** - error log structure around the mark file's second section.
 - **Duty cycle** - one short invocation of an Agent's work (`doWork()`).
 - **DutyCycleStallTracker** - Aeron helper (not Agrona) updating two Counters: max cycle time and threshold-exceeded count.
@@ -302,7 +302,7 @@ All entries were cross-checked against the site text; items that could not be ve
 - **IdleStrategy** - decides how an AgentRunner idles (NoOp, Backoff, Yielding).
 - **isQuorumLeader() / isUnanimousLeader()** - ClusterMember checks used by a candidate: majority of votes with no veto after the election timeout / all members voted for it.
 - **JoinLog** - message to the Clustered Service to subscribe to the Log (or replay) from a start position; carries logPosition, maxLogPosition, memberId, logSessionId, logStreamId, isStartup, role, logChannel.
-- **Leadership term / leadershipTermId** - Raft term; numbered consecutively; a new term starts for every Election even a failed one; distinct from Aeron "terms" of a log buffer. **logLeadershipTermId** - term id of the last entry in a member's Log Recording (-1 if empty in RequestVote). **termBaseLogPosition** - Log position where a leadership term starts.
+- **Leadership term / leadershipTermId** - Raft term; the term an elected leader leads. An election can retry or observe a higher candidate term before a leader takes office, so candidate attempts can leave gaps. It is distinct from Aeron "terms" of a log buffer. **logLeadershipTermId** - term id of the last entry in a member's Log Recording (-1 if empty in RequestVote). **termBaseLogPosition** - Log position where a leadership term starts.
 - **Log (Raft Log)** - the single ordered sequence of messages the cluster processes; a Log Publication/Subscription plus a Log Recording; also an Aeron Transport log buffer.
 - **Log Buffer** - shared-memory buffer holding a Publication's/Image's messages, divided into Terms (3 terms in the examples).
 - **Log Recording** - the Archive Recording of the Log; contains all leadership terms.
@@ -311,7 +311,7 @@ All entries were cross-checked against the site text; items that could not be ve
 - **LMAX / Real Logic** - author's former employer / Martin Thompson's company.
 
 **M-R**
-- **Majority / minority** - more than half of members / the rest (CommitPosition uses "at least half" of members' on-disk positions per overview wording).
+- **Majority / minority** - a strict majority is more than half of the configured members. In a cluster of three members the quorum is two, and in a cluster of four it is three..
 - **MDC (Multi-Destination Cast)** - Publication sending to multiple destinations from one log buffer (leader's Log Publication when no `endpoint` parameter); **MDS** - Multi-Destination Subscription: no endpoint; destinations added; needs `control-mode=manual`.
 - **Media Driver** - per-machine process (C or Java impl) that moves messages between shared memory and the network; can be embedded.
 - **Mark file** - file with header and error log that prevents a second instance on the same directory (archive-mark.dat, cluster-mark.dat, cluster-mark-service-<id>.dat).
@@ -329,7 +329,7 @@ All entries were cross-checked against the site text; items that could not be ve
 - **Recording Events Channel** - optional (disabled by default) channel broadcasting RecordingStarted/RecordingProgress/RecordingStopped. **RecordingSignalEvent** - message on the Control Response Channel (e.g. RecordingSignal.START).
 - **RecordingSession / Recorder / RecordingWriter** - per-Image session copying into a Recording; the agent looping over sessions; writes segment blocks.
 - **recording.log (RecordingLog)** - CM index of Archive recordings (Log and snapshots) and leadership terms; merged with archive.catalog to build the RecoveryPlan.
-- **RecoveryPlan** - data to rebuild cluster state: lastLeadershipTermId, lastTermBaseLogPosition, appendedLogPosition, committedLogPosition, Snapshot list, Log details.
+- **RecoveryPlan** — local recovery metadata assembled from RecordingLog and the Archive recording descriptor. It holds the last term and base, persisted commit marker, Archive append bound, selected snapshots and log coordinates. See chapter 06 for field sources.
 - **RecoveryState counter** - temporary counter passing recovery info (term, snapshot position, timestamp, cluster id, service count, snapshot recording ids) from CM to services at startup; deleted after snapshots load.
 - **Replay / Replay Merge** - Archive replay of a Recording; client-side technique switching from replay to live using an MDS (ch. 03).
 - **Replication (Archive Replication)** - copying a Recording (or part of an older leadership term) between Archives (ReplicateRequest2, ReplicationSession, RecordingReplication); FOLLOWER_LOG_REPLICATION election state; `replicationChannel` e.g. `aeron:udp?endpoint=localhost:0`.
@@ -374,9 +374,9 @@ All entries were cross-checked against the site text; items that could not be ve
 15. **How many members does a cluster typically have?** 3 or 5. [overview]
 16. **Is Aeron Cluster sharding?** No: all members process the same inputs; they behave as one entity. [overview]
 17. **Do clients talk to followers?** No, only the leader; followers' Egress responses are silently dropped. [overview, overview/aeron-cluster]
-18. **When is an entry committed?** When the leader knows a majority of members have it (on disk); CommitPosition is the position at least a majority have. Committing an entry commits earlier ones. [overview/aeron-cluster]
-19. **What do followers send the leader?** AppendPosition messages (disk position). The leader sends CommitPosition. [overview/aeron-cluster]
-20. **Why can the cluster survive a leader crash without losing committed data?** CommitPosition data is on disk on at least a majority; at least one surviving member has everything up to it and can become leader. [overview/aeron-cluster]
+18. **When is an entry committed?** The leader’s commit position covers the entry when a strict majority has reached it. Committing a position also commits the earlier prefix.
+19. **What do followers send the leader?** AppendPosition reports local recording progress. The leader shares the quorum-derived bound in CommitPosition.
+20. **How does the cluster preserve committed data in a leader failover?** Intersecting majorities and vote checks for log freshness protect the committed prefix. Storage durability depends on the deployment’s sync settings and failure model.
 21. **Why must service code be deterministic?** The state machine only takes input from the Log; every member must reach the same state. [overview/aeron-cluster]
 22. **Why is Cluster fast?** Streaming byte copies without interpretation, batching, append-only disk writes, single-threaded service with no locks, no database. [overview/aeron-cluster]
 23. **What is "In-memory" in Aeron Cluster?** In-memory state is the source of truth; durability is via the input Log on disk, replayed deterministically (plus snapshots). [overview]
@@ -393,7 +393,7 @@ All entries were cross-checked against the site text; items that could not be ve
 34. **Does the site document Aeron Premium?** No; only cursory mentions. [misc/aeron-premium]
 35. **Who owns Aeron now?** Adaptive (acquired Real Logic in 2022). [misc/about]
 36. **What are the Cluster election timing defaults?** Election timeout 1 s; startup canvass timeout 60 s; leader heartbeat timeout 10 s; leader heartbeat interval 200 ms; nomination deadline up to 500 ms. (Verified on cluster pages.)
-37. **When was dynamic join removed?** 1.41.0. (cluster pages)
+37. **When did legacy dynamic join go away?** It was deprecated in 1.41.0, absent from the implementation in 1.43.0, and further deprecated API was removed in 1.47.0.
 38. **Which stream ids do the Archive control channels use?** Both the remote and local control channel default to stream id 10; local channel is `aeron:ipc`. (archive pages)
 39. **What is the Archive default threading mode?** DEDICATED (3 threads). INVOKER = 0, SHARED = 1. (archive pages)
 40. **What is the upper half of a replaySessionId?** A replayId counter (starting at 1); the lower 32 bits are the Replay Publication's sessionId. (archive pages)
@@ -419,7 +419,7 @@ All entries were cross-checked against the site text; items that could not be ve
 | Consensus stream id | 108 | cluster messages |
 | Election timeout / heartbeat timeout / interval | 1 s / 10 s / 200 ms | cluster elections |
 | Startup canvass timeout | 60 s | cluster elections |
-| Dynamic join removed | 1.41.0 | cluster pages |
+| Legacy dynamic join | Deprecated 1.41.0, implementation absent in 1.43.0, deprecated API cleanup in 1.47.0 | tagged Cluster code and release notes |
 | ReplayBuffer default | 1 MB (`aeron.archive.file.io.max.length`) | archive replaying |
 | Idle strategies | NoOp, Backoff, Yielding | agrona-agents |
 | Stack | Cluster > Archive > Transport | overview |

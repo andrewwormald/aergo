@@ -13,8 +13,8 @@ Abbreviations: **CM** = Consensus Module; **NLT** = `NewLeadershipTerm` message;
 **What this is:** An Election is a state machine object (`Election`, 18 states) that a CM creates when it starts and whenever it loses its place in the cluster. It is more than choosing a leader: it chooses a leader that holds every Committed entry AND it brings at least a majority of members to the leader's Log position before the Ingress is opened.
 
 - **Why recovery of a majority is part of it:** when the leader opens the Ingress and starts appending to the Log it needs a majority already in step so that consensus on new messages is possible immediately. The Election therefore "coordinates the recovery of at least a majority of the members, before completing. Only then can the Ingress be opened." [site: elections] Code evidence: LEADER_LOG_REPLICATION waits for `quorumPosition >= appendPosition`, LEADER_READY waits for voters/quorum to reach the leader's `logPosition`, and `connectIngress()` is called only in `electionComplete` [official: Election.java:760-770, 822-840; ConsensusModuleAgent.java:1826-1861 @1.47.0].
-- **Raft constraint:** a Log entry confirmed on disk on a majority is Committed and must never be lost, so the elected leader must contain all Committed entries. Aeron implements Raft's election restriction through `compareLog` (term first, then position), section 4.
-- **Leadership term:** the period from one Election to the next; an integer id (= election number). **Each Election creates a new term id even if it fails (split vote)**, because the candidate bumps `candidateTermId` (stored in `node-state.dat`) before asking for votes. The term id is carried in every consensus message so stale members are recognisable. Members vote at most once per candidate term id.
+- **Raft constraint:** elections compare log term then byte position to protect entries that have reached a quorum. Archive recording progress and physical disk synchronization are distinct (see chapter 04).
+- **Leadership term:** a term established when a leader is elected or another member accepts its leadership. Nomination raises and persists `candidateTermId`; a failed ballot can consume that candidate term without establishing a leadership term. Election messages such as RequestVote and NewLeadershipTerm carry term information. Other consensus-stream messages, including BackupQuery and HeartbeatRequest, serve different roles and can omit it. [official: Election.java:447–453,680–726; cluster schema @1.47.0]
 - **Where Elections fit:** at start the CM loads its latest snapshot (if any; `logPosition` = snapshot position, else 0), builds a `RecoveryPlan`, then creates an `Election(isNodeStartup=true, ...)` [official: ConsensusModuleAgent.java:290-327]. If the other members are at the same stage a real election takes place; if the member is behind a running cluster, the leader answers its `CanvassPosition` with a `NewLeadershipTerm` that tells it how to rejoin as a follower (replication of old terms, replay, catchup).
 - **During replay no Egress is connected**, so replayed (old) messages never produce duplicate responses: the JoinLog used for replay always carries `role=FOLLOWER` and `isStartup=true` [official: LogReplay.java:73-80 @1.47.0] and the service only connects egress for `Role.LEADER` with `!isStartup` [official: service/ClusteredServiceAgent.java:802-870 @1.47.0].
 
@@ -66,9 +66,9 @@ If the Election was created because the follower's Log image ended with **end-of
 | Election timeout `aeron.cluster.election.timeout` | **1 second** | CANDIDATE_BALLOT (wait for unanimous, then check quorum), FOLLOWER_BALLOT (wait for NewLeadershipTerm); also base for nomination deadline | canvass, candidate-ballot, follower-ballot |
 | Nomination deadline | random, **up to half the election timeout = up to 500 ms** | set in CANVASS, waited out in NOMINATE | canvass, nominate |
 | Startup canvass timeout `aeron.cluster.startup.canvass.timeout` | **60 seconds** since entering CANVASS | *first* CANVASS after startup: time before a quorum (not all heard-from) candidate may proceed | canvass |
-| Leader heartbeat timeout `aeron.cluster.leader.heartbeat.timeout` | **10 seconds** (`leaderHeartbeatTimeoutNs`) | all other CANVASS times: 10 s since the last NewLeadershipTerm or CommitPosition from the leader; also `replicationDeadlineNs` reset in FOLLOWER_LOG_REPLICATION; triggers 3 & 4 above | canvass, message-handling, elections |
-| `aeron.cluster.leader.heartbeat.interval` | 200 ms | Leader new-term/commit retransmission and follower position heartbeats | Election and ConsensusModuleAgent |
-| LEADER_READY quorum wait | 10 s | `aeron.cluster.leader.heartbeat.timeout` since state entry | Election.leaderReady |
+| Leader heartbeat timeout `aeron.cluster.leader.heartbeat.timeout` | **10 seconds** (`leaderHeartbeatTimeoutNs`) | all other CANVASS times: 10 s since the last NewLeadershipTerm or CommitPosition from the leader; also `replicationDeadlineNs` reset in FOLLOWER_LOG_REPLICATION; the inactive-quorum and leader-heartbeat triggers above | canvass, message-handling, elections |
+| `aeron.cluster.leader.heartbeat.interval` | 200 ms | Leader new-term and commit retransmission and follower position heartbeats | Election and ConsensusModuleAgent |
+| LEADER_READY quorum wait | 10 s by default | After the deadline a quorum at the required position suffices. The earlier check considers members with recorded ballots. | Election.leaderReady |
 | Catchup live join | min(term length / 4, 32 MiB) | Compare the image position with max(catchup join, catchup commit) | ConsensusModuleAgent |
 | `replayChannel` (ConsensusModule) | default **`aeron:ipc`** | LEADER_REPLAY / FOLLOWER_REPLAY | leader-replay |
 | `replayStreamId` (ConsensusModule) | default **103** | LEADER_REPLAY / FOLLOWER_REPLAY | leader-replay |
@@ -176,7 +176,7 @@ Edge labels in the diagram (verbatim): `multi node`, `single node`, `election ti
 
 ### 4.1 Eligibility to be a candidate (CANVASS)
 - Each member records every other member's `logLeadershipTermId` and `logPosition` from received CanvassPositions in its `ClusterMember` objects.
-- To be a candidate: the member needs the **highest / joint-highest `logPosition` within the highest / joint-highest `logLeadershipTermId`**. Any member on a higher term, or higher position within the term, would refuse to vote for it (Raft's election restriction, ensures no Committed entries are lost). More than one candidate may exist if values are joint highest.
+- An immediate nomination must compare favorably with each participating member under the unanimity rule. After the deadline, the quorum check counts known member logs that are at most as recent as the candidate’s. A member with a newer log may later vote against it. [official: ClusterMember.java:1145–1189 @1.47.0]
 - **Unanimous candidate**: every member except the gracefully closed leader has supplied a non-null log position and the candidate’s (log leadership term, position) is at least as recent. The number compared must meet the quorum threshold. It can nominate immediately.
 - **Quorum candidate**: at least a quorum of members with known positions have logs no more recent than the candidate’s. Unknown members do not contribute. After the applicable deadline this candidate can nominate. An appointed leader setting can exclude other members.
 - A candidate sets a **random nomination deadline up to half the election timeout (1 s => up to 500 ms)** (`aeron.cluster.election.timeout`) and moves to NOMINATE at once. [src: canvass]
@@ -187,7 +187,7 @@ Edge labels in the diagram (verbatim): `multi node`, `single node`, `election ti
 - **NOMINATE on deadline expiry:** `candidateTermId` = highest candidateTermId seen **+ 1**; written to node-state.dat **with the current logPosition (position where the next term will start) and the current time as timestamp**. [src: nominate]
 - **onRequestVote:** a member that grants a positive vote also **updates the candidateTermId in node-state.dat** with the message's value. [src: message-handling, nominate]
 - On winning (CANDIDATE_BALLOT): `leadershipTermId = candidateTermId`. [src: candidate-ballot]
-- Remember: each Election (even failed) creates a new term id. [src: elections]
+- A failed ballot consumes a candidate term. A leadership term is established when a candidate wins or a member accepts a leader.
 
 ### 4.3 What makes a vote granted (onRequestVote decision list, in order)
 1. `msg.candidateTermId <= own candidateTermId` -> **negative Vote**.
@@ -215,7 +215,7 @@ Votes are one-per-leadershipTerm (candidateTermId). A Vote can be FOR or AGAINST
 | Followers' `NewLeadershipTerm.isStartup` in the example | - | FALSE |
 
 ### 4.6 Split votes and single node
-- Split vote: each Election creates a new term even if it fails; members start again in CANVASS, starting another leadership term. [src: elections, state-machine]
+- A split ballot can return the election to CANVASS. A later nomination can raise the candidate term again without an intervening leader.
 - The random nomination deadline reduces the chance of several candidates proceeding at once (Raft). [src: nominate]
 - A one-member cluster bypasses CANVASS and voting and enters LEADER_LOG_REPLICATION through the explicit single-member path. Its quorum is one.
 
@@ -291,7 +291,7 @@ Title: *member has voted for a candidate and awaits the result.* [src: follower-
 
 ### 5.6 LEADER_LOG_REPLICATION
 Title: *wait for enough followers to replicate missing Log entries up to the leader's Log position, so consensus can be achieved at that position.* [src: leader-log-replication]
-- **Entry:** from CANDIDATE_BALLOT (won), or INIT (single node, de facto leader). No single-node special-casing: same code sends to zero followers; quorum threshold = 1, quorumPosition = own appendPosition, no AppendPosition needed.
+- **Entry:** after winning CANDIDATE_BALLOT, or directly through the explicit single-member shortcut that persists its raised candidate term. A one-member cluster reaches quorum on its own append position.
 - **Entry actions - Log Publication:** move to **LEADER role**; create the **Log Publication**. If the RecoveryPlan has a record of a previous Log, initial position = `appendPosition` (= Log Recording stop position), else 0. If the Log channel is **MDC** (UDP with no `endpoint` parameter), the other members' **Log endpoints are added as destinations** of the Log Publication.
 - **Per duty cycle:** compute **quorumPosition** ([ClusterMember L874](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ClusterMember.java#L874): the append position a majority has reached); publish **NewLeadershipTerm every 200 ms** (leader heartbeat interval); publish **CommitPosition** (logPosition = quorumPosition) on change or every 200 ms. The example also says it sends a NewLeadershipTerm to the follower to proclaim its win and publishes CommitPosition periodically for the entire term.
 - **Received:** `AppendPosition` from followers (replicating or ready), `CanvassPosition` (records; replies NewLeadershipTerm to lower-term senders; **throws** if sender's logLeadershipTermId > own leadershipTermId - "a new election has been started during the current election"), `RequestVote`.
@@ -301,17 +301,17 @@ Title: *wait for enough followers to replicate missing Log entries up to the lea
 
 ### 5.7 LEADER_REPLAY
 Title: *leader replays any unprocessed entries from the end of its Log to itself, ensuring the whole Log has been processed.* [src: leader-replay]
-- **Entry:** from LEADER_LOG_REPLICATION. A majority has a matching Recording, so all Recording entries are Committed.
+- **Entry:** from LEADER_LOG_REPLICATION after the leader has prepared the recording and a quorum has reached its append position.
 - **Decision on entry:** `logPosition` = snapshot position if loaded else 0; `appendPosition` = end of Log Recording. If `logPosition < appendPosition` replay `[logPosition, appendPosition)`. If equal (no snapshot and no Log, or shutdown after snapshot with no later entries) -> straight to **LEADER_INIT**.
 - Log replay mechanics: see section 8.1 (Consensus Module thread, Clustered Service thread, Replay Publication).
 - **Per duty cycle (after setup):** publish NewLeadershipTerm "on an interval" (no value on this page; 200 ms elsewhere) and CommitPosition (from quorumPosition) on change or interval. quorumPosition is computed from `ClusterMember.logPosition` values, **not** the commit-pos Counter; leader's already = appendPosition; followers set when they send AppendPosition. A majority already match so quorumPosition = end of leader's Log Recording once followers' AppendPositions arrive.
-- **Entry side effect:** reset every `ClusterMember.logPosition` to `NULL_POSITION` (LEADER_READY later needs at least one AppendPosition from each).
-- **Exit:** LogReplay done when LogAdapter reaches `stopPosition` (= appendPosition) -> close LogReplay; `logPosition = appendPosition`; -> **LEADER_INIT**. commit-pos Counter = end of Recording; Clustered Service continues in background.
+- **Entry side effect:** reset every `ClusterMember.logPosition` to `NULL_POSITION` and restore the leader’s current position. Later readiness checks use fresh positions for members with recorded ballots or for a quorum after the timeout.
+- **Exit:** once the LogAdapter reaches `stopPosition` and the CM is outside SNAPSHOT, close LogReplay, set `logPosition = appendPosition` and enter **LEADER_INIT**. With no replay range, proceed directly. The service can continue consuming behind the CM.
 
 ### 5.8 LEADER_INIT
 Title: *start recording the Log Publication, ask ClusteredService to Subscribe to it.* [src: leader-init]
 - **Entry:** from LEADER_REPLAY (Clustered Service may still be replaying).
-- **Actions** (details in 8.2): `joinLogAsLeader` ([ConsensusModuleAgent L1651](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1651)): StartRecordingRequest2 (no existing recording in RecordingLog) or ExtendRecordingRequest2 (existing), Log channel + logStreamId **100** + `logSessionId` + `SourceLocation.LOCAL`; wait for `rec-pos` Counter (label contains logSessionId) -> read-only view = AppendPosition Counter; then wait for services ([L1726](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1726)): send JoinLog (logPosition = appendPosition, no maxLogPosition) and wait for ServiceAck.
+- **Actions** (details in 8.2): `joinLogAsLeader` ([ConsensusModuleAgent L1651](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1651)): StartRecordingRequest2 (no existing recording in RecordingLog) or ExtendRecordingRequest2 (existing), Log channel + logStreamId **100** + `logSessionId` + `SourceLocation.LOCAL`; wait for `rec-pos` Counter (label contains logSessionId) -> read-only view = AppendPosition Counter; then wait for services ([L1726](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1726)): send JoinLog (logPosition = appendPosition, maxLogPosition = Long.MAX_VALUE) and wait for ServiceAck.
 - **Exit guard:** ServiceAck received -> **LEADER_READY**.
 
 ### 5.9 LEADER_READY
@@ -321,7 +321,7 @@ Title: *wait for followers to reach the leader's append position, then closes th
 - **Entry:** from LEADER_INIT (leader processed to end of Recording, Log Publication created and being recorded, Clustered Service subscribed).
 - **Entry/each-cycle actions:** consensus module "update leader position" ([ConsensusModuleAgent L3066](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L3066)): set leader's `ClusterMember.logPosition = appendPosition` (also refreshes its last-updated timestamp; used for quorumPosition); `commitPosition = min(quorumPosition, appendPosition)`, publish CommitPosition if changed or not sent for **200 ms**; set commit-pos counter = commitPosition; sweep uncommitted entries up to commitPosition (clears temporary Consensus Module state). Publish **NewLeadershipTerm every 200 ms**.
 - **Received:** AppendPosition from followers (update ClusterMember). `CommitPosition` with a higher leadershipTermId than expected -> **exception** (new leader detected). `CanvassPosition` with higher logLeadershipTermId -> exception.
-- **Exit guard:** the member(s) that voted for it have caught up (reached its logPosition), **or after a timeout of 10 seconds, a quorum of members has caught up**. At least one AppendPosition per follower is needed (positions were reset in LEADER_REPLAY).
+- **Exit guard:** members with recorded non-null votes must reach the required term and position. After the leader heartbeat deadline, a quorum at that term and position is sufficient. The leader retries appending NewLeadershipTermEvent under back pressure before closing the election. [official: Election.java:822–840; ClusterMember.java:923–958 @1.47.0]
 - **Exit actions:** append **NewLeadershipTermEvent** to the Log (Log message, not the consensus NewLeadershipTerm; so term state is recreated at the right position on replay); notify ConsensusModuleAgent "election is complete" ([L1826](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1826)): prepare client sessions (startup: mark all closing with **TIMEOUT**, don't reconnect; else reconnect sessions that were OPEN, flag NewLeaderEvent pending, sent later in duty cycle [L2840](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L2840), clients then reconnect to new leader); Cluster Control Toggle -> **NEUTRAL**; new RecoveryPlan; **connect Ingress** ([L3540](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L3540)); agent sets `election = null`.
 - Move to **CLOSED**.
 
@@ -335,7 +335,7 @@ Title: *wait for followers to reach the leader's append position, then closes th
 4. Deadline refreshed by CommitPosition from leader AND by NewLeadershipTerm from the leader while in this state. RecordingSignal events are fed to logReplication unless INIT.
 Title: *use Archive Replication to copy one missing leadership term (in part or whole) from the leader's Archive, then move back to CANVASS.* [src: follower-log-replication]
 - **Entry:** from FOLLOWER_BALLOT, CANDIDATE_BALLOT or CANVASS on NewLeadershipTerm where the member is missing entries from before the start of the current leadership term (e.g. it died in an earlier term and the rest ran an Election).
-- **Values captured in onNewLeadershipTerm:** `replicationLeadershipTermId` (term to replicate), `replicationStopPosition` (end of that term; always set, else Catchup would be used), `replicationTermBaseLogPosition` (start of term if replicating from the start, else `NULL_VALUE`; only used to update the Recording Log after replication).
+- **Replication bounds:** replicationLeadershipTermId selects the term, replicationStopPosition is the required end of this copy, and replicationTermBaseLogPosition is set when starting at the next term’s base. At that base, a missing nextLogPosition leaves the member waiting for a usable stop. [official: Election.java:448–502 @1.47.0]
 - **Action:** replicate from current AppendPosition (end of local Log Recording) to `replicationStopPosition`, **one term at a time**; full mechanics in 8.3.
 - **Per duty cycle:** Election sends **AppendPosition** to the leader periodically with the current replication position; watches `replicationCommitPosition` / `replicationDeadlineNs`.
 - **Received:** `CommitPosition` from expected leader -> `replicationCommitPosition = logPosition` (if higher) and **`replicationDeadlineNs = now + leaderHeartbeatTimeoutNs (10 s)`**.
@@ -343,7 +343,7 @@ Title: *use Archive Replication to copy one missing leadership term (in part or 
 
 ### 5.11 FOLLOWER_REPLAY
 Title: *follower replays any unprocessed entries from the end of its Log to itself.* [src: follower-replay]
-- **Entry:** from a number of states (FOLLOWER_BALLOT/CANVASS/CANDIDATE_BALLOT on NewLeadershipTerm with no replication needed; and after term replication via CANVASS). Log Recording matches leader's so all entries are Committed.
+- **Entry:** from CANVASS or an eligible ballot if the member reaches the term base and needs no earlier-term copy. Aeron 1.47.0 replays from logPosition through its local append position. A later release line explicitly bounds follower replay by the leader-notified commit position.
 - **Behaviour:** identical to LEADER_REPLAY (section 8.1) **except** it does **not** publish NewLeadershipTerm or CommitPosition periodically, and exits differently. In the replication example it replays from position 0 (no snapshot) to `length=4064` over `aeron:ipc`, `replayStreamId=103`, into a temporary subscription (not the Log).
 - Messages processed during it: `NewLeadershipTermEvent` Log message (onReplayNewLeadershipTermEvent) - adds new term to recording log, remembers logPosition, sets logLeadershipTermId.
 - **Exit:** CM has replayed to end of Log Recording; Clustered Service continues in background; commit-pos Counter = end of Recording. If **`catchupJoinPosition` is set** (leader already appending in the current term) -> **FOLLOWER_CATCHUP_INIT**; else -> **FOLLOWER_LOG_INIT**. Edge labels: "need to catch up in current leadership term" / "current leadership term not started yet".
@@ -368,7 +368,7 @@ Title: *wait for the leader's Archive to connect to the Catchup endpoint, start 
 ### 5.14 FOLLOWER_CATCHUP
 Title: *catch up to the leader on the Catchup endpoint until the live Log endpoint can be added and merged.* [src: follower-catchup]
 - **Entry:** from FOLLOWER_CATCHUP_AWAIT. Catchup messages arrive in the follower's Log log buffer and are processed like live Log messages.
-- **Variables:** `catchupJoinPosition` (= `logPosition` of last NewLeadershipTerm; leader's position when handled; ahead of start of current term; the thing that triggered Catchup), `catchupCommitPosition` (= `logPosition` of each CommitPosition received while in this state; moving target).
+- **Variables:** catchupJoinPosition is derived from the leader’s publication position if it is ahead. catchupCommitPosition is the maximum accepted current-term leader commit position during this catch-up.
 - **Each invocation:**
   1. `catchupPoll()` ([L1893](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1893)) up to `catchupCommitPosition`: (a) poll the LogAdapter/Log Subscription up to **min(AppendPosition, catchupCommitPosition)** - polling makes the agent process Log messages (tracks client sessions); (b) send **AppendPosition with `APPEND_POSITION_FLAG_CATCHUP`** to the leader (guard the leader uses for completion); (c) set its **commit-pos Counter** (used as limit by the Clustered Service polling the Log Subscription on its own thread).
   2. Add the live destination when `image.position >= max(catchupJoinPosition, catchupCommitPosition) − min(termLength / 4, 32 MiB)`. The follower adds it locally to its subscription.
@@ -407,7 +407,7 @@ Title: *publish AppendPosition to leader, then close the Election.* [src: follow
 | 2 | any (on exception) | INIT | `handleError()` after an exception (e.g. truncation in onNewLeadershipTerm, "new election started during current election", new leader detected in LEADER_READY) | - | message-handling |
 | 3 | INIT | CANVASS | multi node cluster | - | init |
 | 4 | INIT | LEADER_LOG_REPLICATION | single node cluster (skips voting) | - | init |
-| 5 | CANVASS | NOMINATE | member is a candidate (unanimous: heard from all & highest term/position; quorum: majority heard-from after timeout); random nomination deadline set | 60 s (first canvass after startup, `aeron.cluster.startup.canvass.timeout`) / 10 s since last leader message (`aeron.cluster.leader.heartbeat.timeout`); deadline up to 500 ms (half of `aeron.cluster.election.timeout` = 1 s) | canvass |
+| 5 | CANVASS | NOMINATE | Unanimity under the recent-log rule, or a quorum of eligible known logs after the deadline. Set random nomination delay. | Startup canvass or leader heartbeat deadline | Election.canvass |
 | 6 | CANVASS | FOLLOWER_BALLOT | RequestVote received and voted FOR | - | canvass, message-handling |
 | 7 | CANVASS | CANVASS | general NewLeadershipTerm with `logLeadershipTermId` != own | re-sends CanvassPosition (100 ms) | canvass, message-handling |
 | 8 | CANVASS | FOLLOWER_LOG_REPLICATION | direct NewLeadershipTerm; `appendPosition < termBaseLogPosition` (missing earlier term entries) | - | canvass, message-handling |
@@ -422,9 +422,9 @@ Title: *publish AppendPosition to leader, then close the Election.* [src: follow
 | 17 | FOLLOWER_BALLOT | FOLLOWER_REPLAY | NewLeadershipTerm; Log Recording contains entries up to start of new term | within 1 s | follower-ballot |
 | 18 | FOLLOWER_BALLOT | CANVASS | timed out waiting for NewLeadershipTerm; or NewLeadershipTerm with mismatched logLeadershipTermId | 1 s | follower-ballot, message-handling |
 | 19 | LEADER_LOG_REPLICATION | LEADER_REPLAY | `quorumPosition >= appendPosition` | NewLeadershipTerm/CommitPosition every 200 ms meanwhile | leader-log-replication |
-| 20 | LEADER_REPLAY | LEADER_INIT | LogAdapter reached `stopPosition` (= appendPosition), or `logPosition == appendPosition` on entry | - | leader-replay |
+| 20 | LEADER_REPLAY | LEADER_INIT | LogAdapter reaches `stopPosition` and CM is outside SNAPSHOT, or no replay range on entry | - | leader-replay |
 | 21 | LEADER_INIT | LEADER_READY | ServiceAck received (Clustered Service subscribed to Log at startPosition) after rec-pos counter exists | - | leader-init |
-| 22 | LEADER_READY | CLOSED | followers who voted for it caught up to its logPosition, or quorum caught up after timeout; NewLeadershipTermEvent appended; ingress connected | 10 s (quorum), 200 ms heartbeats | leader-ready |
+| 22 | LEADER_READY | CLOSED | All members with non-null ballots reach the term and position, or a quorum reaches them after the heartbeat deadline. Append NewLeadershipTermEvent before completing. | 10 s default quorum wait | Election.leaderReady |
 | 23 | FOLLOWER_LOG_REPLICATION | CANVASS | No bytes needed, or replication ended and stopped with a sufficient commit position | Deadline refreshed by expected leader | Election.followerLogReplication |
 | 24 | FOLLOWER_REPLAY | FOLLOWER_CATCHUP_INIT | replay done and `catchupJoinPosition` set | - | follower-replay |
 | 25 | FOLLOWER_REPLAY | FOLLOWER_LOG_INIT | replay done and `catchupJoinPosition` not set | - | follower-replay |
@@ -523,10 +523,10 @@ Replaying the Log = using Archive Replay to replay the unprocessed part of the L
 1. Create a `LogReplay` ([LogReplay.java](https://github.com/aeron-io/aeron/blob/master/aeron-cluster/src/main/java/io/aeron/cluster/LogReplay.java)) object with: `logPosition` (start), `appendPosition` (end), a client for the local Archive, the Log Recording id, the `LogAdapter` (handler for replayed messages).
 2. LogReplay sends a **ReplayRequest** using ConsensusModule `replayChannel` (default `aeron:ipc`) and `replayStreamId` (default **103**). Archive starts a **ReplaySession** that creates a Publication on that channel/stream; the Archive client returns its `sessionId` = `logSessionId`.
 3. LogReplay adds a **Subscription** for (replayChannel, replayStreamId, logSessionId).
-4. Reset each `ClusterMember.logPosition` to `NULL_POSITION` (LEADER_READY needs >=1 AppendPosition from each follower).
+4. During initial leader replay, reset member log positions to NULL_POSITION. LEADER_READY later checks the members with ballots or the quorum fallback.
 5. Election repeatedly invokes the LogReplay: check ReplaySession connected (Subscription has an Image with logSessionId). On Image: (a) give it to the ConsensusModuleAgent's `LogAdapter` (polls the Image, replays into the agent); (b) ask the agent to send **JoinLog** to the Clustered Service (replayChannel, replayStreamId, logSessionId, startPosition, stopPosition); (c) **wait for ServiceAck** (Clustered Service subscription connected and at startPosition) - without this, a fast CM could finish and disconnect so the Replay Publication closes before the Clustered Service subscribes.
 6. Then LogReplay asks the agent to poll replay messages: LogAdapter reads them and calls `onReplayXXX()` methods such as `onReplaySessionOpen()` ([L1492](https://github.com/aeron-io/aeron/blob/1.47.0/aeron-cluster/src/main/java/io/aeron/cluster/ConsensusModuleAgent.java#L1492)). After each poll the agent updates the **commit-pos Counter** to the new Log position, **gating** the ClusteredService so it doesn't get ahead.
-7. Done when LogAdapter reaches **stopPosition** (= appendPosition). Then: close LogReplay (LogAdapter disconnects from Image, sets its logPosition to Image position, closes the Image's Subscription; Clustered Service has its own Subscription which stays open); `logPosition = appendPosition`; -> LEADER_INIT (leader).
+7. Replay completes when the LogAdapter reaches stopPosition and the CM is outside SNAPSHOT. Close the replay subscription. A leader then goes to LEADER_INIT. [official: LogReplay.java:98–102 @1.47.0]
 8. Leader only, each duty cycle: NewLeadershipTerm on an interval; CommitPosition from quorum position on change/interval (quorum from ClusterMember.logPosition, not commit-pos).
 
 **Clustered Service thread (parallel):**
@@ -539,7 +539,7 @@ Replaying the Log = using Archive Replay to replay the unprocessed part of the L
 7. The JoinLog role is **hardcoded to FOLLOWER for replay** (role=0) so the leader's Clustered Service does not connect Egress sessions.
 8. Processes from BoundedLogAdapter in its own duty cycle, unsynchronised with the CM.
 
-**Replay Publication:** has **2 Subscriptions** (CM and Clustered Service - page doesn't name the second owner explicitly); the ReplaySession closes after both reach the end of the Replay (it has published to end position).
+**Replay publication:** the CM creates a subscription and coordinates each configured service’s join. With zero services it skips the service wait. The Archive replay session completes when publication advances to the replay limit. It does not wait for all consumers to reach the end. [official: LogReplay.java:48–85; ConsensusModuleAgent.java:1726–1755; ReplaySession.java:431–440 @1.47.0]
 
 **Follower variant (FOLLOWER_REPLAY):** same, no NewLeadershipTerm/CommitPosition publishing; exits via catchupJoinPosition test. Example ReplayRequest (member 0 CM -> its own Archive): `controlSessionId=537541647, correlationId=116, recordingId=0, position=0 (no snapshot), length=4064 (stop at C), replayStreamId=103, fileIoMaxLength=-1, replayToken=-1, replayChannel='aeron:ipc'`.
 
@@ -547,7 +547,7 @@ Replaying the Log = using Archive Replay to replay the unprocessed part of the L
 - `joinLogAsLeader`: passes Election's `logSessionId` (= sessionId of the Log Publication created in LEADER_LOG_REPLICATION; the single session, "extra security").
 - RecordingLog has no recording -> **StartRecordingRequest2**; existing -> **ExtendRecordingRequest2** (record at end). Args: Log channel, `logStreamId` (**100**), `logSessionId`, **SourceLocation.LOCAL** (leader is the sending end of UDP; Archive reads sending log buffer directly via a **Spy subscription** instead of round-tripping via UDP).
 - Archive creates **RecordingPos (`rec-pos`) Counter** with `logSessionId` in the label. CM waits for it, creates a read-only view = **AppendPosition Counter**.
-- CM sends JoinLog (logPosition = appendPosition, i.e. end of the Log where the new Recording starts; **no maxLogPosition**); waits for ServiceAck.
+- CM sends JoinLog (logPosition = appendPosition, i.e. end of the Log where the new Recording starts; maxLogPosition = Long.MAX_VALUE); waits for ServiceAck.
 - The leader CM does **not subscribe** to the Log itself: it appends to the Log as it processes live messages (client session tracking, no consensus needed).
 - **JoinLog payload comparison:**
 
@@ -591,12 +591,12 @@ Replaying the Log = using Archive Replay to replay the unprocessed part of the L
 | 3 | M1 | CANVASS | periodically sends CanvassPosition (term + position of last entry); waits for others or for NewLeadershipTerm (a leader may already exist) |
 | 4 | M2 | CANVASS | sends CanvassPosition; on receiving M1's evaluates own Log vs. all; waits for each other member's CanvassPosition or a timeout ("10 seconds") then re-evaluates for consensus |
 | 5 | M2 | CANVASS | both equal -> candidate, random nomination deadline -> NOMINATE |
-| 6 | M2 | NOMINATE | waits for deadline or NewLeadershipTerm; keeps sending CanvassPosition |
+| 6 | M2 | NOMINATE | Keeps broadcasting CanvassPosition while awaiting the nomination deadline or a qualifying RequestVote. |
 | 7 | M1 | CANVASS | receives M2's CanvassPosition; also a candidate; sets deadline -> NOMINATE |
 | 8 | M1 | NOMINATE | deadline expires first: clears votes, votes for self (3-node: needs one more) -> CANDIDATE_BALLOT |
 | 9 | M1 | CANDIDATE_BALLOT | sends RequestVote, awaits Vote (FOR/AGAINST) |
 | 10 | M2 (Follower) | NOMINATE | gets RequestVote before deadline; sends Vote FOR; becomes follower -> FOLLOWER_BALLOT |
-| 11 | Follower | FOLLOWER_BALLOT | waits for result (split vote -> all restart in CANVASS, new term) |
+| 11 | Follower | FOLLOWER_BALLOT | Awaits a matching-term leader announcement; a timeout returns to CANVASS. |
 | 12 | M1 | CANDIDATE_BALLOT | records Vote, wins ("landslide") -> LEADER_LOG_REPLICATION (if timed out -> CANVASS) |
 | 13 | Leader | LEADER_LOG_REPLICATION | sends NewLeadershipTerm to follower; periodic CommitPosition for whole term; creates Log Publication; waits for quorum at same position; followers have same entries -> LEADER_REPLAY |
 | 14 | Leader | LEADER_REPLAY | Archive replays Log Recording from snapshot position (or start) to CM and Clustered Service (CM only tracks client sessions); periodic NewLeadershipTerm + CommitPosition (changes or periodic); when done -> LEADER_INIT |
@@ -605,7 +605,7 @@ Replaying the Log = using Archive Replay to replay the unprocessed part of the L
 | 17 | Leader | LEADER_INIT | Archive records Log Publication; Clustered Service listens -> LEADER_READY |
 | 18 | Follower | FOLLOWER_LOG_INIT | creates Log Subscription (not yet existing) -> FOLLOWER_LOG_AWAIT (if catchup had been done, subscription exists -> FOLLOWER_READY) |
 | 19 | Follower | FOLLOWER_LOG_AWAIT | Archive records the Log Subscription; Clustered Service listens -> FOLLOWER_READY |
-| 20 | Leader | LEADER_READY | waits for followers at end of Leader's Log Recording (positions reset in LEADER_REPLAY: needs >=1 AppendPosition each); keeps publishing CommitPosition and NewLeadershipTerm |
+| 20 | Leader | LEADER_READY | Awaits the position of members with ballots, or a quorum after the timeout, while publishing commit and leadership updates. |
 | 21 | Follower | FOLLOWER_READY | publishes AppendPosition; election complete; connects Ingress -> CLOSED, discarded |
 | 22 | Leader | LEADER_READY | gets AppendPosition; follower at correct position; election complete; Ingress -> CLOSED |
 
@@ -690,15 +690,15 @@ The author added logging to his copy of Aeron: every Cluster and Archive message
 5. **What are the canvass timeouts?** 60 s since entering CANVASS for the first CANVASS after startup (`aeron.cluster.startup.canvass.timeout`); otherwise 10 s since last NewLeadershipTerm/CommitPosition from the leader (`aeron.cluster.leader.heartbeat.timeout`). They apply to becoming a quorum candidate when not all members were heard from.
 6. **What is the election timeout and where is it used?** 1 s (`aeron.cluster.election.timeout`): CANDIDATE_BALLOT unanimous->quorum check and fail-to-CANVASS timeout; FOLLOWER_BALLOT wait for NewLeadershipTerm; nomination deadline is random up to half of it (500 ms).
 7. **What is a unanimous versus quorum candidate?** Unanimity compares the logs of every member except a gracefully closed leader and requires known positions for at least a quorum. After the deadline, matching or outranking at least a quorum of known member logs is sufficient.
-8. **What is the Raft election restriction in Aeron terms?** Candidate must have highest/joint-highest logPosition within highest/joint-highest logLeadershipTermId; members with more recent entries return a negative Vote.
+8. **What is the Raft election restriction in Aeron terms?** A member compares log leadership term first and position second. A voter with a newer log rejects the candidate. Which members must have reached a compatible position during canvass depends on whether the election is starting early or after the canvass deadline.
 9. **When is a Vote negative?** If `candidateTermId <= own candidateTermId`, or the voter has more recent log entries (higher term or equal term and higher position). A leader voter also sends the candidate a NewLeadershipTerm.
 10. **In which states can a member give a positive vote?** CANVASS, NOMINATE, CANDIDATE_BALLOT, FOLLOWER_BALLOT (after passing the two negative checks); it then updates node-state.dat and goes to FOLLOWER_BALLOT.
 11. **What does a candidate send and what do the fields mean?** RequestVote: `logLeadershipTermId` (-1 if empty), `logPosition` (Archive appendPosition, 0 if empty), `candidateTermId` (highest seen + 1).
 12. **How is candidateTermId chosen and stored?** NOMINATE: highest seen +1, stored in node-state.dat with logPosition and timestamp; voters also store the value from a RequestVote they accept.
 13. **When does a candidate win?** Immediately with matching-term unanimity, allowing the gracefully closed leader exception and requiring quorum. At the ballot deadline a matching-term quorum suffices if no matching-term vote was negative.
-14. **What if the vote splits?** The ballot times out (1 s) and goes back to CANVASS; a new term id is consumed; random nomination deadlines reduce repeat clashes.
+14. **What if the vote splits?** An unsuccessful ballot returns to CANVASS at the deadline. It consumes a candidate term. The next nomination uses a randomized delay and can raise the candidate term again.
 15. **Does one veto block a quorum win?** Yes - quorum leader requires a majority with no votes against; a vote against prevents isQuorumLeader (unanimity is impossible too).
-16. **What does a follower do on NewLeadershipTerm?** (CANVASS/FOLLOWER_BALLOT/CANDIDATE_BALLOT only) check logLeadershipTermId matches (else CANVASS), truncate+INIT if next term not empty, set catchupJoinPosition if leader's logPosition > own appendPosition, FOLLOWER_LOG_REPLICATION if appendPosition < termBaseLogPosition, else FOLLOWER_REPLAY.
+16. **What does a follower do on NewLeadershipTerm?** In CANVASS or a matching ballot, it can truncate when the matching log term has a known next-term base below its local append position. Below the announced term base, it starts replication when the next-term bounds permit it. A missing next-term ID in that case is an error. At or beyond the announced term base it enters FOLLOWER_REPLAY. A log-term mismatch takes it to CANVASS.
 17. **What is catchupJoinPosition and how does it decide the exit of FOLLOWER_REPLAY?** The leader's `logPosition` from NewLeadershipTerm if greater than follower's appendPosition. Set -> FOLLOWER_CATCHUP_INIT; unset -> FOLLOWER_LOG_INIT.
 18. **How many leadership terms does FOLLOWER_LOG_REPLICATION copy at once?** One (whole or tail). It returns to CANVASS and re-enters for each further term.
 19. **What are `replicationStopPosition` and `replicationTermBaseLogPosition`?** Stop = end of the term to replicate (always set). TermBase = start of that term if replicating from its start, else NULL_VALUE; only used to update the Recording Log afterwards.
@@ -713,7 +713,7 @@ The author added logging to his copy of Aeron: every Cluster and Archive message
 28. **How does the CM learn the Log recording position?** Archive creates `rec-pos` counter labelled with logSessionId; CM finds it and uses a read-only view as the AppendPosition Counter.
 29. **What does the leader wait for in LEADER_LOG_REPLICATION?** quorumPosition (append position a majority has reached) to reach its appendPosition. Minority stragglers are left behind.
 30. **How often does the leader send NewLeadershipTerm and CommitPosition?** NewLeadershipTerm every 200 ms (leader heartbeat interval); CommitPosition when it changes or every 200 ms.
-31. **What does LEADER_READY wait for?** AppendPosition from members who voted for it showing they reached its logPosition, or after 10 s a quorum caught up. Positions were reset to NULL_POSITION in LEADER_REPLAY so at least one AppendPosition is required.
+31. **What does LEADER_READY wait for?** Members with non-null votes must reach its log position in its term. After the leader heartbeat deadline, a quorum at that position suffices. The leader also needs a successful offer of NewLeadershipTermEvent.
 32. **What happens at Election completion?** Leader appends NewLeadershipTermEvent; sessions prepared (startup: all closed with TIMEOUT; otherwise reconnect OPEN ones with pending NewLeaderEvent); Control Toggle NEUTRAL; new RecoveryPlan; Ingress connected; `election = null`.
 33. **What completes FOLLOWER_READY?** A successful AppendPosition offer to the leader. Both roles activate their node control toggle when the election completes. Only the leader activates the cluster-wide toggle.
 34. **What is the difference between NewLeadershipTerm and NewLeadershipTermEvent?** Former = Consensus message between members; latter = Log message appended in LEADER_READY and handled (only in FOLLOWER_CATCHUP and FOLLOWER_REPLAY) by onReplayNewLeadershipTermEvent to rebuild term state when replaying.
@@ -748,7 +748,7 @@ The author added logging to his copy of Aeron: every Cluster and Archive message
 | Startup canvass timeout | 60 s from CANVASS state entry until the startup election first leaves CANVASS; unanimity can proceed earlier |
 | Leader heartbeat timeout | 10 s (`aeron.cluster.leader.heartbeat.timeout`) |
 | `aeron.cluster.leader.heartbeat.interval` | 200 ms default for leader new-term/commit retransmission and follower position heartbeats |
-| LEADER_READY quorum wait | 10 s |
+| LEADER_READY | At first checks positions of members with recorded ballots. After 10 s by default, a quorum at the required position is sufficient. |
 | Catch-up live join | Image position reaches max(catchup join, catchup commit) minus min(term length / 4, 32 MiB) |
 | replayChannel / replayStreamId | `aeron:ipc` / 103 |
 | logStreamId | 100 |
@@ -763,6 +763,6 @@ The author added logging to his copy of Aeron: every Cluster and Archive message
 | onReplayNewLeadershipTermEvent accepted in | FOLLOWER_CATCHUP, FOLLOWER_REPLAY |
 | Example positions | A=1312, B=2848, C=4064, D=6496 (moving 6592, 6656, 6880) |
 | Example JoinLog ids | replay session 1448296859 (stream 103), live 1448296858 (stream 100) |
-| Triggers | unexpected newer-term msgs; RecordingSignalEvent stop; leader no AppendPosition 10 s; follower no CommitPosition 10 s; Log Image closed |
+| Triggers | Relevant newer-term traffic, unexpected recording stop, inactive quorum, leader heartbeat timeout, or log Image closure |
 | Election states | Counter codes 0–17, INIT through CLOSED; see §3 |
 | Follower replay versus live | Local bounded Archive replay on stream 103; in-term catch-up and live log use stream 100 |

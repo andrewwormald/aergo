@@ -205,7 +205,7 @@ images/56.logbuffer
 loss-report.dat
 ```
 - Some `publications/` entries may be IPC, some Network. `images/` holds only Network Image log buffers.
-- File name = `<registrationId>.logbuffer`. The example shows `2.logbuffer`, whose metadata Registration/Correlation ID is 2 (matches the filename) `[site: aeron-transport/log-buffer-example]`. Registration id = correlation id of the command that created the log buffer. The extension `.logbuffer` is fixed.
+- File name: `<registrationId>.logbuffer`. A publication’s original registration id comes from the creation command. An incoming network Image gets a fresh driver correlation id on SETUP rather than the subscriber’s add command id. The example publication `2.logbuffer` stores 2 in its metadata. [official: DriverConductor.java:274–308 @1.44.0]
 - LogInspector example path on the page: `/tmp/aeron-logbuffers/2.logbuffer` (a copied file).
 
 ### 6.2 Detecting a running driver (multiple instances)
@@ -299,7 +299,7 @@ Decode: `00 02 00 00` = 0x200 (cnc version 0.2.0); `00 03 10 00` = 0x00100300 to
 ### 7.4 to-driver and to-clients buffers: purpose
 - Client -> driver commands (e.g. create a Publication) go to **to-driver**; driver -> client responses go to **to-clients**. Many Clients may use one driver, so many writers to to-driver and each Client must pick out its own responses.
 - **to-driver = [ManyToOneRingBuffer](https://github.com/aeron-io/agrona/blob/master/agrona/src/main/java/org/agrona/concurrent/ringbuffer/ManyToOneRingBuffer.java)** (Agrona): many Clients (different processes) write without overwriting each other. Instances are **flyweights**: each process has its own instance; state (head and tail positions, correlation counter, consumer heartbeat) lives in the shared buffer's trailer (section 7.5).
-- `nextCorrelationId()` on the ring buffer: an atomically incremented number kept in the trailer; Clients add a correlationId to each command; the driver echoes it in the response in to-clients. Also used wherever an id unique within the driver is needed, e.g. a connecting client calls it to generate its **clientId**, which is added to every message the client sends. Registration ids (log buffer file names) are the correlation ids of the creating commands.
+- `nextCorrelationId()` on the ring buffer: an atomically incremented number kept in the trailer; Clients add a correlationId to each command; the driver echoes it in the response in to-clients. Also used wherever an id unique within the driver is needed, e.g. a connecting client calls it to generate its **clientId**, which is added to every message the client sends. A publication log uses the original registration id. A network Image log uses a new driver correlation id.
 - **to-clients = broadcast**: single producer (driver), many consumers (Clients); no RingBuffer implements one-to-many so a broadcast abstraction is mapped over the buffer. The driver uses [BroadcastTransmitter](https://github.com/aeron-io/agrona/blob/master/agrona/src/main/java/org/agrona/concurrent/broadcast/BroadcastTransmitter.java); each Client uses a [BroadcastReceiver](https://github.com/aeron-io/agrona/blob/master/agrona/src/main/java/org/agrona/concurrent/broadcast/BroadcastReceiver.java) (via `CopyBroadcastReceiver`) to poll. A client that is too slow is lapped and loses events (it must detect `lapped count`); clients therefore drain it from their conductor duty cycle.
 
 ### 7.5 Many-to-one ring buffer layout (to-driver)
@@ -500,9 +500,9 @@ Described in LogBufferDescriptor. Field table as given on the page:
 | Tail Counter 2 | Pub | Tail position for Term 2 (64 bits; top 32 bits contain the TermId) |
 | Active Term Count | Pub | The active Term count used by the producer of this log. Starts at 0 and increments each time a Term rotates |
 | End of Stream Position | Pub/Img | If the stream has ended, this is the end position |
-| Is Connected | Pub | True if there is at least one subscriber connected |
+| Is Connected | Pub | Network publications apply the required-receiver check and can simulate connection for spies when configured. IPC publications use their subscriber links. [official: NetworkPublication.java:363–378,912–926; IpcPublication.java @1.44.0] |
 | Active Transport Count | Img | Number of active transports for the Image. Written by PublicationImage |
-| Registration / Correlation ID | Pub/Img | The correlation id of the command that created this log buffer |
+| Registration / Correlation ID | Pub/Img | Original publication registration id or a fresh correlation id allocated to a network Image on SETUP. |
 | Initial Term Id | Pub/Img | A random 32-bit number (can be negative) |
 | Default Frame Header Length | Pub/Img | Length of the Default Frame Header |
 | MTU Length | Pub/Img | When message length + HEADER_LENGTH > MTU Length, the message is fragmented. Should not exceed the network MTU |
@@ -680,8 +680,8 @@ Beware: classes like NetworkPublication are shared by the Driver Conductor and S
 
 ## Expert FAQ
 
-1. **What files does the Media Driver create and where?** `cnc.dat`, `loss-report.dat`, `publications/<regId>.logbuffer`, `images/<regId>.logbuffer`, all in shared memory (on Linux a subdirectory of `/dev/shm`); no regular files on the filesystem.
-2. **What does the number in `N.logbuffer` mean?** The registration (correlation) id of the command that created the log buffer; it equals the Registration/Correlation ID in the metadata (example `2.logbuffer` has 0x2 at metadata offset 0x100).
+1. **What files does the Media Driver create and where?** `cnc.dat`, `loss-report.dat`, `publications/<regId>.logbuffer`, `images/<regId>.logbuffer`, as memory-mapped files in the configured Aeron directory. The Java default uses `/dev/shm/aeron-<user>` on Linux when available, and the temporary directory otherwise.
+2. **What does the number in `N.logbuffer` mean?** It is the publication’s original registration id or the driver-assigned network Image correlation id. The metadata at 0x100 stores the same ID used in the filename. [official: DriverConductor.java:1678–1695,1726–1736 @1.44.0]
 3. **How is a log buffer file laid out?** Three equal terms, optional page-alignment padding, then 4 KiB of metadata. Compute the metadata start as file length minus 4,096.
 4. **What are valid term lengths?** Powers of 2 from 64 KB to 1 GB inclusive: 15 values.
 5. **Max message length?** termLength / 8, capped at 16 MB. 64 KB term -> 8 KB.
@@ -732,7 +732,7 @@ Beware: classes like NetworkPublication are shared by the Driver Conductor and S
 
 | Item | Value |
 |---|---|
-| Files | `cnc.dat`, `loss-report.dat`, `publications/<regId>.logbuffer`, `images/<regId>.logbuffer` (shared memory, `/dev/shm`) |
+| Files | `cnc.dat`, `loss-report.dat`, `publications/<regId>.logbuffer`, `images/<regId>.logbuffer` (memory-mapped files in the configured Aeron directory) |
 | Log buffer layout | Three equal terms, optional alignment padding, then 4 KiB metadata starting at file length − 4,096 |
 | Term length | 2^16 .. 2^30 (64 KB - 1 GB); max msg = termLength/8, <= 16 MB |
 | Active term / id | `count % 3`; `InitialTermId + count` |
@@ -743,6 +743,8 @@ Beware: classes like NetworkPublication are shared by the Driver Conductor and S
 | UDP and IPC defaults | MTU 1,408 B (payload max 1,376 B); default term length 16 MiB UDP, 64 MiB IPC |
 | Page size | default 4 KB, up to 1 GB |
 | Metadata offsets (from section start) | 0x00 tail0, 0x08 tail1, 0x10 tail2, 0x18 activeTermCount, 0x80 EOS pos, 0x88 isConnected, 0x8C activeTransportCount, 0x100 regId(8), 0x108 initialTermId, 0x10C hdrLen, 0x110 MTU, 0x114 termLen, 0x118 pageSize, 0x140 default frame header (32B) |
+| Network Image metadata | The receiver-side Image correlation ID identifies the Image, names the log file, and is stored at metadata offset 0x100. |
+| Connected flag | Set according to driver connection state. For a network publication, configured simulated connection can count a local spy. |
 | Example 64KB log file | metadata at 0x30000, file end 0x31000 |
 | cnc.dat header | 48 B (aligned 128): ver, 5 lengths, liveness timeout 10 s, start ts, PID |
 | Default cnc sections | to-driver 1 MB + 0x300; to-clients 1 MB + 0x80; counters meta 4 MB; counter values 1 MB; error log 1 MB; total 8,389,632 -> 8,392,704 file |

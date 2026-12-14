@@ -105,7 +105,7 @@ Each recorded Image gets its own Recording with a `recordingId` ("just a number 
 - **Same fixed length for all Segment files of one Recording** (`segmentFileLength` in the descriptor; other Recordings may differ).
 - Configured length (`aeron.archive.segment.file.length`, **default 128 MiB = 134217728**) is validated in `Archive.Context.conclude()`: must be a **power of 2, 64 KiB (TERM_MIN_LENGTH) <= length <= 1 GiB (TERM_MAX_LENGTH)** else `ArchiveException`. Per recording the actual length is **`max(configured, image termBufferLength)`** - a segment smaller than the Term is silently raised to the Term length, not rejected. Hence each file holds exactly 1, 2, 4, 8... Terms. [official: Archive.java:1293-1299; ArchiveConductor.java:1757 @1.44.0]
 - Each segment file is created with `RandomAccessFile.setLength(segmentLength)`: **pre-sized (sparse zeros)** to the full segment length when it is opened. [official: RecordingWriter.java:217]
-- Data is copied piecemeal as messages are written, not in large batches.
+- Each recording duty cycle can write a block of fragments from `blockPoll()`. For a padding block, Archive writes the 32-byte header and advances by the full logical padding length. [official: RecordingWriter.java:107–146 @1.44.0]
 - A Segment file's offset 0 always corresponds to a **Term boundary** of the Publication (`segmentFileBasePosition` is computed relative to the *start Term*): if recording begins mid-Term, bytes before the start position within that file are zero.
 - Rollover: when `segmentOffset >= segmentLength` the writer closes the file and opens the next base position; if that file already exists it fails with `segment file already exists`. [official: RecordingWriter.java onFileRollOver]
 
@@ -135,7 +135,7 @@ Archive can add a checksum to each **DATA frame** as it records (`aeron.archive.
 - The checksum is computed over the frame **excluding the 32-byte header** (`checksum.compute(addr, frameOffset + HEADER_LENGTH, alignedLength - HEADER_LENGTH)`) and **written into the frame header's sessionId field**, so segment files are not larger. [official: RecordingWriter.java computeChecksum; ReplaySession.verifyChecksum]
 - **Padding frames are never checksummed on the recording side** when the block is a PAD frame (`null == checksum || isPaddingFrame`) and are **not verified on replay**. A mismatch on replay throws `ArchiveException("CRC checksum mismatch at offset=...")`.
 - On replay the sessionId/streamId of every DATA frame are overwritten with the Replay Publication's values (after the checksum check), so losing the original sessionId does not matter.
-- The record and replay checksum classes are independent properties; to replay a recording that has checksums, configure a replay checksum (otherwise the frames are replayed with the checksum in the sessionId field overwritten anyway, but unverified).
+- Set the replay checksum to verify a checksummed recording. Replay can also proceed with verification disabled. It replaces the DATA frame’s session and stream ids in either case. [official: ReplaySession.java:366–379 @1.44.0]
 - Catalog descriptor checksums (RecordingDescriptorHeader.checksum) use the same record-checksum class.
 
 ---
@@ -294,7 +294,7 @@ Every later request carries `controlSessionId` (first field); `correlationId` (s
 | REJECTED | every 200 ms send `ControlResponse(ERROR, relevantId = AUTHENTICATION_REJECTED(10), "authentication rejected")` | ends by the connect-timeout deadline -> INACTIVE |
 | INACTIVE | | -> DONE (session closed, control-sessions counter decremented, an `ArchiveEvent` "controlSessionId=.. terminated: reason" is logged unless closed by the client) |
 | DONE | removed by the conductor | |
-Connect timeout (`aeron.archive.connect.timeout`, default **5 s**) bounds INIT..CHALLENGED: no activity within it -> INACTIVE ("failed to establish initial connection: state=X"). A client request while still not ACTIVE is ignored (`attemptToActivate` only acts from AUTHENTICATED).
+The server starts the connect deadline once the asynchronous response publication exists. `aeron.archive.connect.timeout` defaults to 5 s and bounds the following connection and authentication stages. A normal client request can activate an AUTHENTICATED session. [official: ControlSession.java:757–844 @1.44.0]
 
 ### 7.4 Authenticator / challenge flow (`io.aeron.security`, in aeron-client; shared with Cluster)
 Interfaces [official: aeron-client/.../security @1.44.0/1.47.0]:
@@ -305,13 +305,13 @@ Interfaces [official: aeron-client/.../security @1.44.0/1.47.0]:
 
 Flow with a challenge: client `AuthConnectRequest(creds)` -> `onConnectRequest` -> CONNECTED -> authenticator `challenge(bytes)` -> server sends **`Challenge`** (template 59: `controlSessionId`, `correlationId`, `version`, `encodedChallenge`) -> session CHALLENGED -> client `credentialsSupplier.onChallenge(bytes)` -> **`ChallengeResponse`** (template 60: `controlSessionId`, `correlationId` (new), `encodedCredentials`) -> `onChallengeResponse` -> `onChallengedSession` -> `authenticate(principal)` or `reject()`. The client loop in `AeronArchive.AsyncConnect` repeats SEND_CHALLENGE_RESPONSE / AWAIT_CHALLENGE_RESPONSE until an OK/ERROR `ControlResponse` is received; on ERROR it sends `CloseSessionRequest` and throws `ArchiveException(message, errorCode)` (AUTHENTICATION_REJECTED = 10). [official: client/AeronArchive.java:3670-3720 @1.44.0]
 
-Authorisation: **`aeron.archive.authorisation.service.supplier`** supplies the request authoriser. The default supplier allows requests. For every request after connect the demuxer calls `authorisationService.isAuthorised(schemaId = 101, templateId, null, encodedPrincipal)`; if false the client gets `ControlResponse ERROR` with relevantId **UNAUTHORISED_ACTION (13)** "unauthorised action". `encodedPrincipal` is whatever `authenticate(...)` was given. [official: ControlSessionDemuxer.java:1036 @1.44.0; ControlSessionAdapter.java:1108 @1.47.0]
+Configure request authorization with `aeron.archive.authorisation.service.supplier`. The default supplier allows requests. Ordinary commands call `isAuthorised(101, templateId, null, encodedPrincipal)` and return ERROR with UNAUTHORISED_ACTION (13) if denied. CloseSession and ChallengeResponse use separate session lookup paths for cancellation and authentication. [official: ControlSessionDemuxer.java:153–167,753–779,1029–1047 @1.44.0]
 
 Replication credentials: a `ReplicateRequest2` may carry `encodedCredentials` (since schema version 8); the replicating Archive wraps them in `ReplicationCredentialsSupplier` (returns them for connect; **challenge/response is not supported for replication** - see `ReplicationParams`).
 
 ### 7.5 Server-side control session idle timeout / liveness
-- **1.44.0**: there is **no idle timeout** for an established (ACTIVE) control session. The session is closed only when the client sends `CloseSessionRequest`, when the response publication is no longer connected (client's response subscription gone), or when a pending response cannot be delivered within `aeron.archive.connect.timeout`. A silent but still-connected client keeps its session forever; `KeepAliveRequest` has no server-side timer to reset. [official: ControlSession.java doWork/sendResponses @1.44.0]
-- **1.47.0** adds `aeron.archive.session.liveness.check.interval` (default **1 s**): while ACTIVE the session sends an **periodic `ControlResponse(OK)` with correlation id NULL_VALUE** so a dead client (response publication disconnected) is detected promptly; it is a probe, not a client-silence timeout. [official: ControlSession.java:213-217 @1.47.0]
+- **1.44.0:** An ACTIVE control session has no idle-silence timeout. A close request, loss of the response publication, or exhaustion of the response-delivery timeout can close it. If the incoming control-request Image closes, its demuxer also aborts all attached sessions. [official: ControlSession.java doWork/sendResponses; ControlSessionDemuxer.java:94–109 @1.44.0]
+- **1.47.0** adds `aeron.archive.session.liveness.check.interval` (default **1 s**): while ACTIVE the session sends a **periodic `ControlResponse(OK)` with correlation id NULL_VALUE** so a dead client (response publication disconnected) is detected promptly; it is a probe, not a client-silence timeout. [official: ControlSession.java:213-217 @1.47.0]
 - The **client-side** timeouts are `aeron.archive.message.timeout` (default **10 s**) for waiting on responses and the connect/`AsyncConnect` attempts.
 
 ---
@@ -480,11 +480,11 @@ Several `AeronArchive` list methods query the Catalog; they return results via a
 Methods: `AeronArchive.replay()` (also **creates a Subscription** and returns it) and `startReplay()` (app must create the Subscription itself). Parameters:
 - `recordingId` (look up in Catalog)
 - `replayPosition` - position to replay from, or `NULL_POSITION` for the start
-- `length` is the requested maximum amount of data. Use `NULL_LENGTH` (−1) to replay the entire available range and follow a live recording. A positive request is clamped to the permissible range.
+- `length` sets the replay end position relative to the start, subject to the recording bounds. Archive can emit the whole last aligned frame when its start is below a non-frame-aligned limit. Use `NULL_LENGTH` (−1) to replay the entire available range and follow a live recording. [official: ReplaySession.java:346–409 @1.44.0]
 - `replayChannel` and `replayStreamId` - where Archive publishes; the app must subscribe
 
 `startBoundedReplay()`: like startReplay but also takes `limitCounterId` = id of a **Counter in cnc.dat** queried by the replay to determine how far it may read; the counter may advance during the replay.
-With a limit counter, Archive recomputes the readable end using that counter. A finite request length still terminates at the corresponding replay limit.
+With a limit counter, Archive recomputes the readable end from the counter. The requested end position bounds which frame may start next.
 
 ### 8.6 Stop Replay
 Takes `replaySessionId` (returned by `startReplay()`).
@@ -553,32 +553,32 @@ Five-step animation (normalised):
 ---
 ## 10. Recording in detail
 
-[official: RecordingSession.java:31–38,139–272 and RecordingWriter.java @1.44.0] A recording runs through INIT → RECORDING → INACTIVE → STOPPED. Archive increments the recording position as fragment blocks are persisted. Checksumming can replace a recorded DATA header’s session id with the checksum. It skips padding. Replay regenerates padding as described in §11.4.
+[official: RecordingSession.java:31–38,139–272 and RecordingWriter.java @1.44.0] Normal recording progresses from INIT to RECORDING, INACTIVE and STOPPED. Writer initialization failure transitions directly from INIT to STOPPED. Archive updates the recording position after writing a block. Checksumming uses the DATA frame’s session id field. Replay regenerates padding.
 
 `RecordingSession` reads from a Log Buffer through its **`Image`** ([Image.java](https://github.com/aeron-io/aeron/blob/master/aeron-client/src/main/java/io/aeron/Image.java)) and writes via a **`RecordingWriter`** ([RecordingWriter.java](https://github.com/aeron-io/aeron/blob/master/aeron-archive/src/main/java/io/aeron/archive/RecordingWriter.java)) to Segment files. [src: aeron-archive/recording]
 
 - Polling uses **`blockPoll()` with a `BlockHandler`** (blocks of fragments), not the regular one-fragment-at-a-time `poll()`. The BlockHandler is the RecordingWriter, which writes each block to disk. It knows the Segment length and creates a new file each time the current one is full.
 - **BlockHandlers are never called with a block spanning a Term boundary**. Segment length is a multiple of Term length so a block never needs a mid-block file switch.
 - After each block is written, the **`rec-pos`** counter is updated with the new position.
-- Messages are copied **verbatim** (unless Checksums are enabled); a diff of a Log Buffer Term and Segment Term would be identical. The **PAD frame at the end of a Term is copied too**.
+- Recording writes DATA in fragment blocks. A padding block writes the PAD header only, skipping the unused bytes while advancing by the full aligned padding length. With a configured record checksum, DATA stores the checksum in place of the session id.
 
 ### 10.1 Worked example (5-step animation)
 TermLength 2 MB; Log Buffer has three Terms; metadata InitialTermId 1005; Segment length = 2 x Term = 4 MB. Diagram shows ActiveTermCount 0..3 and TermIds 1003..1008 (partition Term 0/1/2 reuse as the Publication wraps: TermId 1005,1006,1007,1008 in successive terms; 1003/1004 are the earlier ids shown for the log partitions).
 1. Empty log buffer with 3 Terms of 2 MB; first segment will record from Publication start: `rec-pos` = 0; filename `0-0.rec`.
 2. Publication writes to Term 0; RecordingSession receives messages from its Image and writes them to the segment; `rec-pos` advanced after each write (snapshot, not one batch).
-3. More messages copied verbatim (even the PAD frame at end of Term 1).
+3. More DATA blocks are copied. At the end of Term 1 the recorder writes the PAD header and advances across the full padding length.
 4. At the end of Term 1 the segment is full -> new segment starting at **4 MB (4194304)** into the Recording, which is the start of Term 2: `0-4194304.rec`.
 5. Publication wraps to Term 0 again; RecordingSession continues copying into the second segment; new segments are created as needed.
 [src: aeron-archive/recording]
 
 ### 10.2 Recording signals and events
 - When a User Application starts or stops a Recording, a **`RecordingSignalEvent`** is sent to **it** on its Control Response Channel.
-- **Recording Events Channel**: broadcasts recording events to multiple clients (multiple hosts). **Disabled by default.** If enabled it may be **multicast** (if the network supports it) or **MDC (Multi-Destination Cast)**. Events (sent by the **RecordingSession**):
+- **Recording Events Channel**. When enabled, the Archive creates an exclusive publication on the configured URI. The default URI is dynamic UDP MDC. Other valid publication channels can be configured. The RecordingSession sends the following events. [official: ArchiveConductor.java:150–151 @1.44.0]
 
 | Event | Fields | Notes |
 |---|---|---|
 | `RecordingStarted` | recordingId, channel, streamId, sessionId, startPosition, sourceIdentity (e.g. `aeron:ipc` or host:port) | |
-| `RecordingProgress` | recordingId, startPosition, position | sent on **every write, after `rec-pos` is updated** |
+| `RecordingProgress` | recordingId, startPosition, position | Offered after recording progress advances. A failed offer is retried with the latest position, so events can skip intermediate writes. |
 | `RecordingStopped` | recordingId, startPosition, stopPosition | |
 [src: aeron-archive/recording]
 
@@ -589,7 +589,7 @@ The Recorder can contain many RecordingSessions each with a RecordingWriter. Aft
   45:               31,744 - archive-recorder total write bytes - archiveId=1
   46:            1,353,831 - archive-recorder total write time in ns - archiveId=1
 ```
-`archiveId` = the `clientId` of the Aeron Client that Archive uses to talk to the Media Driver (as described in cnc.dat). Two Archives on one Media Driver have different archiveIds. (Counter type ids are not given in the source; 44-46 are just AeronStat counter ids in the example.) [src: aeron-archive/recording]
+Archive uses the id configured on its Context or through `aeron.archive.id`, falling back to the Archive’s Aeron client id when unset. In this sample the counter allocation ids are 44–46. [official: Archive.java:2580–2586,3485–3495 @1.44.0]
 
 The `rec-pos` counter is also a cnc.dat counter (one per active Recording; type "RecordingPosition"). [src: start-recording, recording]
 
@@ -643,7 +643,7 @@ Fields and initialisation (replay of an active Recording behaves like a bounded 
 | `replayPosition` | where the replay reads from next | `RecordingDescriptor.startPosition`, or the request `position` if set |
 | `limitPosition` | a **Counter** whose value bounds how far to replay | **bounded replay**: counter from the request; else **active Recording**: its `rec-pos` counter; else (stopped): null |
 | `stopPosition` | current position replay will stop at (NOT the descriptor's stopPosition); re-evaluated when reached if there is a limit Counter | `limitPosition` counter value if there is one, else the Recording stopPosition |
-| `replayLimit` | Absolute maximum position for this request | Replay start plus the requested length clamped to the available range. For an open-ended replay with a counter the absolute maximum is Long.MAX_VALUE; the counter bounds actual reads. |
+| `replayLimit` | Absolute bound for starting the next frame | Replay start plus the clamped requested length. A frame starting below the bound can extend past it. An open-ended replay with a counter uses Long.MAX_VALUE here and the counter bounds reads. |
 [src: aeron-archive/replaying]
 
 ### 11.4 The replay cycle (7-step animation, normalised)
@@ -663,7 +663,7 @@ A positive per-request `fileIoMaxLength` must be at least the recorded MTU. The 
 A **single buffer in `Archive.Context` shared by all ReplaySessions** (each reads a Segment file into it before publishing). All ReplaySessions are invoked one after another by the Replayer on the same thread, so sharing is safe. Length = **`aeron.archive.file.io.max.length=1MB`**; it is wrapped in a smaller `UnsafeBuffer` for a specific ReplaySession if the session was configured with a smaller **`fileIoMaxLength`**; a larger `fileIoMaxLength` is **ignored**. [src: aeron-archive/replaying]
 
 ### 11.6 StreamIds, SessionIds, Checksums on replay
-Every frame read has the original Publication's StreamId and SessionId. With checksums enabled the SessionId field holds the recording-time checksum, which is checked first. **Regardless of checksums, all StreamIds and SessionIds are rewritten to those of the Replay Publication** before offering to the Log Buffer. [src: aeron-archive/replaying]
+In replayed DATA, Archive verifies the stored session id as a checksum when replay verification is configured, then sets the replay publication’s stream and session ids. A PAD ends the DATA batch and is regenerated with `appendPadding`. [official: ReplaySession.java:366–409 @1.44.0]
 
 ### 11.7 Replayer counters (cnc.dat)
 After each Segment read, bytes read and time are reported to the Replayer **even if the offer to the Publication fails**:
@@ -777,8 +777,8 @@ Counters/files: catalog file `archive.catalog` (Archive.java:220 @ T47), mark fi
 25. **What is the rec-pos counter initialised to?** The Image's join position (the Sender position when the Spy was created; 0 in the example). It is advanced after each written block.
 26. **Why does Archive use blockPoll() instead of poll()?** It writes whole blocks of fragments at once; blocks never span a Term boundary and Segment length is a multiple of Term length, so no mid-block file switch.
 27. **How many RecordingSessions per Subscription?** One per Image/Log Buffer; a Subscription with several Images gets several RecordingSessions.
-28. **What are the Recording Events and when are they sent?** RecordingStarted, RecordingProgress (every write after rec-pos update), RecordingStopped, sent by the RecordingSession on the Recording Events Channel (disabled by default; multicast or MDC). Separately each starting/stopping client gets a RecordingSignalEvent on its own Control Response Channel.
-29. **What counters does the Recorder maintain?** archive-recorder max write time in ns (44), total write bytes (45), total write time in ns (46) in the AeronStat example; archiveId = clientId of Archive's Aeron client.
+28. **When is RecordingProgress emitted?** The recorder offers it when progress advances. If the offer fails, it retries at the latest recorded position, so individual writes may be coalesced.
+29. **What counters does the Recorder maintain?** Maximum write time, total bytes written and total write time (allocation ids 44–46 in the example). The archive id uses the Context/property value if set, with the Aeron client id as the fallback.
 30. **And the Replayer?** archive-replayer max read time (47), total read bytes (48), total read time (49); reported after every read even if the offer fails.
 31. **What alignment must replayPosition satisfy?** 32-byte alignment, at or after the start and strictly before the stop for a stopped recording. The replay validates the actual frame header where required.
 32. **How is termOffset computed for replay validation?** replayPosition mod termLength (RecordingSummary).
@@ -788,7 +788,7 @@ Counters/files: catalog file `archive.catalog` (Archive.java:220 @ T47), mark fi
 36. **How does a replay of an active recording tail it?** limitPosition = the recording's rec-pos counter; at stopPosition it re-reads the counter and updates stopPosition, so it advances as the recording grows. A stopped recording has no counter, so the session ends at stopPosition ('done').
 37. **How big is the ReplayBuffer and can a session enlarge it?** 1 MB default (`aeron.archive.file.io.max.length`); a smaller per-session fileIoMaxLength wraps a smaller UnsafeBuffer; a larger one is ignored. It is shared by all ReplaySessions (single Replayer thread).
 38. **What happens on BACK_PRESSURED?** Replay position stays at the first unoffered frame. The next read retries from there. Complete aligned DATA frames can include individual fragments.
-39. **Why are DATA headers rewritten on replay?** To deliver on the replay publication’s session and stream. Checksums are checked first; PAD frames are appended anew.
+39. **Why are DATA headers rewritten on replay?** To deliver on the replay publication’s session and stream. When replay verification is configured, the replayer checks the checksum before rewriting the header. It appends padding anew.
 40. **What are the Detach Segments preconditions?** Choose a recording-relative segment boundary beyond the first segment and at or before the segments containing the stop/recording position and all active replay positions.
 41. **What does Purge Segments do differently from Detach?** Same checks, but also deletes the files.
 42. **How does Attach Segments decide where to stop?** It walks back by segment length from the current first file; stops when a file is missing, or after a first-file whose first fragment isn't at file start (found by scanning 32-byte boundaries for a non-zero frame length).
@@ -822,11 +822,13 @@ Counters/files: catalog file `archive.catalog` (Archive.java:220 @ T47), mark fi
 | ReplayBuffer | 1 MB (`aeron.archive.file.io.max.length`) |
 | Replay connect timeout | 5 s -> INACTIVE |
 | ReplaySession states | INIT → REPLAY → INACTIVE → DONE. A length of −1 requests the entire available range. |
+| Replay length | The position check uses each frame’s start. Replay can send the complete final DATA frame across a non-frame-aligned bound. |
 | replaySessionId | upper 32 = replayId (from 1), lower 32 = replay Publication sessionId |
 | SourceLocation | LOCAL 0 for a sending-side UDP spy, REMOTE 1 for a receiving-side UDP subscription. IPC is resolved independently. |
 | Recorder counters | 44 max write ns, 45 total write bytes, 46 total write ns (example ids) |
 | Replayer counters | 47 max read ns, 48 total read bytes, 49 total read ns (example ids) |
-| Recording events | RecordingStarted / RecordingProgress / RecordingStopped (channel disabled by default; multicast or MDC) |
+| Recording events | RecordingStarted / RecordingProgress / RecordingStopped (disabled by default, configured publication URI, dynamic UDP MDC by default) |
+| Padding and progress | The recorder writes the PAD header and advances across the full padding. Progress notifications can coalesce. |
 | ReplayMerge live join | UDP manual MDS, gap ≤ min(term length / 4, 32 MiB) |
 | Session creation | AuthConnectRequest -> ControlSession(controlSessionId) -> ControlResponse(OK) |
 | Recording example | TermLength 2 MB, InitialTermId 1005, segment 4 MB: `0-0.rec`, `0-4194304.rec` |
