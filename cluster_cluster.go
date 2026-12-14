@@ -3,6 +3,7 @@ package aergo
 import (
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -117,12 +118,17 @@ type AeronCluster struct {
 	egressEndedN  atomic.Int32
 	egressWork    int // messages handled by the current poll
 	ingressPubs   []*Publication
+	// ingressMembers[i] is the member ingressPubs[i] reaches. The slice is
+	// built from the members whose publication could be created, so a member
+	// is found by its id here, never by its index in cfg.Members.
+	ingressMembers []int32
 
 	// egressMalformed is set once a malformed egress message is reported, and
 	// cleared by the next good one, so a flood is reported once.
 	egressMalformed bool
 
 	leaderMemberId    int32
+	leaderKnown       bool // leaderMemberId was named by the cluster, not just the zero value
 	leadershipTermId  int64
 	clusterSessionId  int64
 	correlationId     int64
@@ -135,6 +141,10 @@ type AeronCluster struct {
 	lastReconnectMs   int64
 	osThreadLocked    bool
 	redirectAttempts  int
+
+	// challengeResponse is an encoded ChallengeResponse waiting to be offered
+	// (the first offer can be back pressured). It is cleared once sent.
+	challengeResponse []byte
 }
 
 func NewCluster(cfg ClusterConfig) (*AeronCluster, error) {
@@ -175,6 +185,8 @@ func (c *AeronCluster) Connect() {
 	c.state = StateCreateEgressSubscription
 	c.connectStartMs = time.Now().UnixMilli()
 	c.redirectAttempts = 0
+	c.leaderKnown = false
+	c.challengeResponse = nil
 }
 
 func (c *AeronCluster) Poll() int {
@@ -302,20 +314,29 @@ func (c *AeronCluster) awaitSubscriptionConnected() int {
 }
 
 func (c *AeronCluster) createIngressPublications() int {
-	c.ingressPubs = make([]*Publication, 0, len(c.cfg.Members))
-	for _, member := range c.cfg.Members {
-		uri := fmt.Sprintf("aeron:udp?endpoint=%s", member.Endpoint)
-		if c.cfg.IngressChannel != "" {
-			uri = c.cfg.IngressChannel
-		}
+	c.ingressPubs = make([]*Publication, 0, len(c.cfg.Members)+1)
+	c.ingressMembers = c.ingressMembers[:0]
+	add := func(memberID int32, uri string) {
 		// Exclusive, as in Java's AeronCluster: the client is driven from one
 		// goroutine, so each ingress publication has a single writer.
 		pub, err := c.aeronClient.AddExclusivePublication(uri, c.cfg.IngressStreamId)
 		if err != nil {
-			c.cfg.Listener.OnError(c, fmt.Errorf("create ingress publication to member %d: %w", member.MemberId, err))
-			continue
+			c.cfg.Listener.OnError(c, fmt.Errorf("create ingress publication to member %d: %w", memberID, err))
+			return
 		}
 		c.ingressPubs = append(c.ingressPubs, pub)
+		c.ingressMembers = append(c.ingressMembers, memberID)
+	}
+	switch {
+	case len(c.cfg.Members) > 0:
+		for _, member := range c.cfg.Members {
+			// As in Java, IngressChannel is a template and each member's
+			// endpoint is put into it.
+			add(member.MemberId, ingressChannelFor(c.cfg.IngressChannel, member.Endpoint))
+		}
+	case c.cfg.IngressChannel != "":
+		// No member list: one ingress channel, used as it is.
+		add(-1, c.cfg.IngressChannel)
 	}
 	if len(c.ingressPubs) == 0 {
 		c.handleDisconnect("no ingress publications")
@@ -323,6 +344,26 @@ func (c *AeronCluster) createIngressPublications() int {
 	}
 	c.state = StateAwaitPublicationConnected
 	return 1
+}
+
+// ingressChannelFor returns the ingress channel for a member: template with
+// its endpoint set, or a plain UDP channel to the endpoint when there is no
+// template.
+func ingressChannelFor(template, endpoint string) string {
+	if template == "" {
+		return "aeron:udp?endpoint=" + endpoint
+	}
+	base, params, hasParams := strings.Cut(template, "?")
+	kept := make([]string, 0, 4)
+	if hasParams {
+		for _, kv := range strings.Split(params, "|") {
+			if kv != "" && !strings.HasPrefix(kv, "endpoint=") {
+				kept = append(kept, kv)
+			}
+		}
+	}
+	kept = append(kept, "endpoint="+endpoint)
+	return base + "?" + strings.Join(kept, "|")
 }
 
 func (c *AeronCluster) awaitPublicationConnected() int {
@@ -365,12 +406,18 @@ func (c *AeronCluster) sendConnectRequest() int {
 			return 1
 		}
 	}
+	// The member is not connected, or the offer was back pressured: try again
+	// next poll, but not for ever.
+	if c.isConnectTimedOut() {
+		c.handleDisconnect("connect request timeout")
+	}
 	return 0
 }
 
 func (c *AeronCluster) awaitConnectReply() int {
 	c.pollEgress()
 	workCount := c.egressWork
+	workCount += c.sendPendingChallengeResponse()
 
 	if c.state == StateAwaitConnectReply && c.isConnectTimedOut() {
 		c.handleDisconnect("connect reply timeout")
@@ -470,6 +517,16 @@ func (c *AeronCluster) onConnectReplyMessage(buffer []byte) {
 	var hdr MessageHeader
 	hdr.Decode(buffer, 0)
 
+	if hdr.TemplateId == TemplateIdChallenge && c.egressFits(buffer, &hdr, challengeBlockLength, 1) {
+		var ch Challenge
+		ch.DecodeWithBlockLength(buffer, HeaderSize, int(hdr.BlockLength))
+		if ch.CorrelationId == c.correlationId {
+			c.answerChallenge(&ch)
+		}
+		c.egressWork++
+		return
+	}
+
 	if hdr.TemplateId == TemplateIdSessionEvent && c.egressFits(buffer, &hdr, sessionEventMinBlockLength, 1) {
 		var evt SessionEvent
 		evt.DecodeWithBlockLength(buffer, HeaderSize, int(hdr.BlockLength))
@@ -477,6 +534,7 @@ func (c *AeronCluster) onConnectReplyMessage(buffer []byte) {
 			if evt.Code == EventCodeOK {
 				c.clusterSessionId = evt.ClusterSessionId
 				c.leaderMemberId = evt.LeaderMemberId
+				c.leaderKnown = true
 				c.leadershipTermId = evt.LeadershipTermId
 				c.lastKeepAliveMs = time.Now().UnixMilli()
 				c.state = StateConnected
@@ -492,6 +550,7 @@ func (c *AeronCluster) onConnectReplyMessage(buffer []byte) {
 				// it up via c.leaderMemberId on the next attempt.
 				c.redirectAttempts++
 				c.leaderMemberId = evt.LeaderMemberId
+				c.leaderKnown = true
 				c.cfg.Listener.OnSessionEvent(c, &evt)
 				c.state = StateSendConnectRequest
 			} else {
@@ -519,6 +578,9 @@ func (c *AeronCluster) onConnectedMessage(buffer []byte) {
 		}
 		var smh SessionMessageHeader
 		consumed := smh.DecodeWithBlockLength(buffer, bodyOffset, int(hdr.BlockLength))
+		if smh.ClusterSessionId != c.clusterSessionId {
+			break // egress of another session sharing this channel
+		}
 		payloadOffset := bodyOffset + consumed
 		payloadLen := len(buffer) - payloadOffset
 		c.cfg.Listener.OnMessage(c, smh.Timestamp, buffer, payloadOffset, payloadLen)
@@ -529,6 +591,9 @@ func (c *AeronCluster) onConnectedMessage(buffer []byte) {
 		}
 		var evt SessionEvent
 		evt.DecodeWithBlockLength(buffer, bodyOffset, int(hdr.BlockLength))
+		if evt.ClusterSessionId != c.clusterSessionId {
+			break // another session's event: not ours to act on
+		}
 		c.cfg.Listener.OnSessionEvent(c, &evt)
 		if evt.Code == EventCodeClosed {
 			c.handleDisconnect("session closed by cluster")
@@ -540,20 +605,17 @@ func (c *AeronCluster) onConnectedMessage(buffer []byte) {
 		}
 		var evt NewLeaderEvent
 		evt.DecodeWithBlockLength(buffer, bodyOffset, int(hdr.BlockLength))
+		if evt.ClusterSessionId != c.clusterSessionId {
+			break
+		}
 		c.leaderMemberId = evt.LeaderMemberId
+		c.leaderKnown = true
 		c.leadershipTermId = evt.LeadershipTermId
 		c.cfg.Listener.OnNewLeader(c, &evt)
 
-	case TemplateIdChallenge:
-		if !c.egressFits(buffer, &hdr, challengeBlockLength, 1) {
-			break
-		}
-		var ch Challenge
-		ch.DecodeWithBlockLength(buffer, bodyOffset, int(hdr.BlockLength))
-		c.handleChallenge(&ch)
-
 	default:
-		c.cfg.Listener.OnMessage(c, 0, buffer, 0, len(buffer))
+		// Anything else (a late Challenge, templates this client does not
+		// know) is not for the application, as in Java's AeronCluster.
 	}
 	c.egressWork++
 }
@@ -599,25 +661,49 @@ func (c *AeronCluster) egressFits(buffer []byte, hdr *MessageHeader, minBlockLen
 	return fits
 }
 
-func (c *AeronCluster) handleChallenge(ch *Challenge) {
-	responseData := c.cfg.Listener.OnChallenge(c, ch)
-	if responseData == nil {
-		return
+// answerChallenge replies to the cluster's challenge during connect. As in
+// Java's AsyncConnect, the reply carries a new correlation id and the cluster's
+// next SessionEvent answers that id, so c.correlationId moves to it. The
+// listener's nil answer means empty credentials, which is what Java's default
+// credentials supplier gives.
+func (c *AeronCluster) answerChallenge(ch *Challenge) {
+	creds := c.cfg.Listener.OnChallenge(c, ch)
+	next := time.Now().UnixNano()
+	if next <= c.correlationId {
+		next = c.correlationId + 1
 	}
+	c.correlationId = next
 	resp := ChallengeResponse{
-		CorrelationId:    ch.CorrelationId,
+		CorrelationId:    c.correlationId,
 		ClusterSessionId: ch.ClusterSessionId,
-		ChallengeData:    responseData,
+		ChallengeData:    creds,
 	}
 	n := resp.Encode(c.sendBuf, 0)
-	if pub := c.leaderPublication(); pub != nil {
-		result, err := pub.Offer(c.sendBuf[:n])
-		if err != nil {
-			c.cfg.Listener.OnError(c, fmt.Errorf("send challenge response: %w", err))
-		} else if result <= 0 {
-			c.cfg.Listener.OnError(c, fmt.Errorf("send challenge response: offer result=%d", result))
-		}
+	c.challengeResponse = append(c.challengeResponse[:0], c.sendBuf[:n]...)
+	c.sendPendingChallengeResponse()
+}
+
+// sendPendingChallengeResponse offers the waiting challenge response. It stays
+// pending while the offer is back pressured, until the connect times out.
+func (c *AeronCluster) sendPendingChallengeResponse() int {
+	if len(c.challengeResponse) == 0 {
+		return 0
 	}
+	pub := c.leaderPublication()
+	if pub == nil {
+		return 0
+	}
+	result, err := pub.Offer(c.challengeResponse)
+	if err != nil {
+		c.cfg.Listener.OnError(c, fmt.Errorf("send challenge response: %w", err))
+		c.challengeResponse = nil
+		return 0
+	}
+	if result > 0 {
+		c.challengeResponse = nil
+		return 1
+	}
+	return 0
 }
 
 func (c *AeronCluster) sendKeepAlive() {
@@ -641,6 +727,9 @@ func (c *AeronCluster) handleDisconnect(reason string) {
 		pub.Close()
 	}
 	c.ingressPubs = nil
+	c.ingressMembers = c.ingressMembers[:0]
+	c.leaderKnown = false
+	c.challengeResponse = nil
 
 	if c.cfg.AutoReconnect {
 		if c.cfg.MaxReconnectAttempts > 0 && c.reconnectAttempts >= c.cfg.MaxReconnectAttempts {
@@ -677,13 +766,19 @@ func (c *AeronCluster) isConnectTimedOut() bool {
 	return time.Now().UnixMilli()-c.connectStartMs > c.cfg.ConnectTimeoutMs
 }
 
+// leaderPublication is the ingress publication for the leader once the cluster
+// has named it (connect reply, redirect or new leader event), found by member
+// id. Before that it is the first connected one, as in Java: any member will
+// answer a connect request, with a redirect if it is not the leader.
 func (c *AeronCluster) leaderPublication() *Publication {
-	if len(c.ingressPubs) == 0 {
-		return nil
-	}
-	idx := int(c.leaderMemberId)
-	if idx >= 0 && idx < len(c.ingressPubs) {
-		return c.ingressPubs[idx]
+	if c.leaderKnown {
+		for i, id := range c.ingressMembers {
+			if id == c.leaderMemberId {
+				return c.ingressPubs[i]
+			}
+		}
+		// Named a member this client has no publication to (the endpoint list
+		// in the redirect is not read yet): fall back to any connected one.
 	}
 	for _, pub := range c.ingressPubs {
 		if pub.IsConnected() {

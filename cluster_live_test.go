@@ -13,7 +13,10 @@ type liveListener struct {
 	NoopListener
 	events []SessionEvent
 	errs   []error
+	answer []byte // credentials for a challenge (AERGO_CLUSTER_ANSWER)
 }
+
+func (l *liveListener) OnChallenge(_ Cluster, _ *Challenge) []byte { return l.answer }
 
 func (l *liveListener) OnSessionEvent(_ Cluster, e *SessionEvent) { l.events = append(l.events, *e) }
 func (l *liveListener) OnError(_ Cluster, err error)              { l.errs = append(l.errs, err) }
@@ -24,6 +27,7 @@ func (l *liveListener) OnError(_ Cluster, err error)              { l.errs = app
 //
 //	AERGO_CLUSTER_DIR        media driver directory the cluster prints
 //	AERGO_CLUSTER_ENDPOINT   ingress endpoint, default localhost:10000
+//	AERGO_CLUSTER_ANSWER     credentials to answer a challenge with, if the cluster sends one
 //	AERGO_CLUSTER_LOG        the cluster's stdout file; when set, the test also
 //	                         checks the cluster saw our message and closed the
 //	                         session on our request
@@ -39,7 +43,7 @@ func TestLiveJavaClusterSession(t *testing.T) {
 		endpoint = "localhost:10000"
 	}
 
-	l := &liveListener{}
+	l := &liveListener{answer: []byte(os.Getenv("AERGO_CLUSTER_ANSWER"))}
 	cfg := DefaultClusterConfig()
 	cfg.AeronDir = dir
 	cfg.Members = []ClusterMember{{MemberId: 0, Endpoint: endpoint}}

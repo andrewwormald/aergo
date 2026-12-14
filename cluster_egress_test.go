@@ -27,7 +27,12 @@ func (r *recordingListener) OnSessionEvent(_ Cluster, e *SessionEvent) {
 // egressMessage encodes what the cluster sends a client: a session message
 // header followed by the application payload.
 func egressMessage(ts int64, payload []byte) []byte {
-	smh := SessionMessageHeader{LeadershipTermId: 1, ClusterSessionId: 7, Timestamp: ts}
+	return egressMessageFor(7, ts, payload)
+}
+
+// egressMessageFor is egressMessage for a given session.
+func egressMessageFor(session, ts int64, payload []byte) []byte {
+	smh := SessionMessageHeader{LeadershipTermId: 1, ClusterSessionId: session, Timestamp: ts}
 	buf := make([]byte, HeaderSize+sessionMessageHeaderBlockLength, HeaderSize+sessionMessageHeaderBlockLength+len(payload))
 	smh.Encode(buf, 0)
 	return append(buf, payload...)
@@ -37,10 +42,11 @@ func newEgressTestCluster(state ClusterState) (*AeronCluster, *Publication, *rec
 	pub, sub, _ := newFragPair(fragTestTermLen)
 	l := &recordingListener{}
 	c := &AeronCluster{
-		cfg:             ClusterConfig{Listener: l, KeepAliveIntervalMs: int64(time.Hour / time.Millisecond)},
-		state:           state,
-		egressSub:       sub,
-		lastKeepAliveMs: time.Now().UnixMilli(),
+		cfg:              ClusterConfig{Listener: l, KeepAliveIntervalMs: int64(time.Hour / time.Millisecond)},
+		state:            state,
+		clusterSessionId: 7, // the session egressMessage is for
+		egressSub:        sub,
+		lastKeepAliveMs:  time.Now().UnixMilli(),
 	}
 	c.egressAssembler = NewFragmentAssembler(c.dispatchEgress)
 	c.egressFragments = c.egressAssembler.OnFragment
@@ -169,14 +175,14 @@ func TestClusterEgressShortFrameIsDroppedAndReported(t *testing.T) {
 		{"message header only", StateConnected, frame(0xFFFF, TemplateIdSessionMessageHeader)},
 		{"session event header only", StateConnected, frame(0xFFFF, TemplateIdSessionEvent)},
 		{"new leader header only", StateConnected, frame(0xFFFF, TemplateIdNewLeaderEvent)},
-		{"challenge header only", StateConnected, frame(0xFFFF, TemplateIdChallenge)},
+		{"challenge header only", StateAwaitConnectReply, frame(0xFFFF, TemplateIdChallenge)},
 		{"connect reply header only", StateAwaitConnectReply, frame(0xFFFF, TemplateIdSessionEvent)},
 		{"closing header only", StateClosing, frame(0xFFFF, TemplateIdSessionEvent)},
 		{"message block shorter than its fields", StateConnected, frame(4, TemplateIdSessionMessageHeader, make([]byte, 4)...)},
 		{"session event without its detail length", StateConnected, frame(sessionEventBlockLength, TemplateIdSessionEvent, make([]byte, sessionEventBlockLength)...)},
 		{"session event detail past the end", StateConnected, frame(sessionEventBlockLength, TemplateIdSessionEvent, append(make([]byte, sessionEventBlockLength), varLength(1000)...)...)},
 		{"new leader endpoints past the end", StateConnected, frame(newLeaderEventBlockLength, TemplateIdNewLeaderEvent, append(make([]byte, newLeaderEventBlockLength), varLength(1000)...)...)},
-		{"challenge data past the end", StateConnected, frame(challengeBlockLength, TemplateIdChallenge, append(make([]byte, challengeBlockLength), varLength(1000)...)...)},
+		{"challenge data past the end", StateAwaitConnectReply, frame(challengeBlockLength, TemplateIdChallenge, append(make([]byte, challengeBlockLength), varLength(1000)...)...)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,7 +218,7 @@ func TestClusterEgressMessageInTheSameBatchAsConnectReply(t *testing.T) {
 	evt := SessionEvent{CorrelationId: 42, ClusterSessionId: 99, LeadershipTermId: 3, Code: EventCodeOK}
 	buf := make([]byte, 512)
 	n := evt.Encode(buf, 0)
-	for _, m := range [][]byte{buf[:n], egressMessage(7, []byte("welcome"))} {
+	for _, m := range [][]byte{buf[:n], egressMessageFor(99, 7, []byte("welcome"))} {
 		if r, err := pub.Offer(m); err != nil || r <= 0 {
 			t.Fatalf("setup offer: %d, %v", r, err)
 		}

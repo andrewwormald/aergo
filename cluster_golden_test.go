@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"testing"
+	"time"
 )
 
 // Golden bytes from testdata/cluster-golden/Golden.java: Aeron 1.47.0's own
@@ -153,12 +154,13 @@ type goldenListener struct {
 	leaders    []NewLeaderEvent
 	challenges []Challenge
 	events     []SessionEvent
+	answer     []byte // what OnChallenge replies with
 }
 
 func (g *goldenListener) OnNewLeader(_ Cluster, e *NewLeaderEvent) { g.leaders = append(g.leaders, *e) }
 func (g *goldenListener) OnChallenge(_ Cluster, c *Challenge) []byte {
 	g.challenges = append(g.challenges, *c)
-	return nil
+	return g.answer
 }
 func (g *goldenListener) OnSessionEvent(_ Cluster, e *SessionEvent) { g.events = append(g.events, *e) }
 
@@ -166,6 +168,7 @@ func (g *goldenListener) OnSessionEvent(_ Cluster, e *SessionEvent) { g.events =
 // session id. Every later offer and keepalive carries that term.
 func TestEgressNewLeaderEventFromJavaSetsTerm(t *testing.T) {
 	c, pub, _ := newEgressTestCluster(StateConnected)
+	c.clusterSessionId = goldenSession // the event is for this session
 	g := &goldenListener{}
 	c.cfg.Listener = g
 
@@ -192,7 +195,11 @@ func TestEgressNewLeaderEventFromJavaSetsTerm(t *testing.T) {
 // A real 16 byte Challenge must reach the application with its ids the right
 // way round, rather than being dropped as malformed.
 func TestEgressChallengeFromJavaReachesListener(t *testing.T) {
-	c, pub, _ := newEgressTestCluster(StateConnected)
+	c, pub, _ := newEgressTestCluster(StateAwaitConnectReply)
+	c.correlationId = goldenTerm // the challenge answers our connect request
+	c.sendBuf = make([]byte, 4096)
+	c.connectStartMs = time.Now().UnixMilli()
+	c.cfg.ConnectTimeoutMs = int64(time.Hour / time.Millisecond)
 	g := &goldenListener{}
 	c.cfg.Listener = g
 
@@ -200,7 +207,7 @@ func TestEgressChallengeFromJavaReachesListener(t *testing.T) {
 		t.Fatalf("offer: %d, %v", r, err)
 	}
 	for i := 0; i < 5 && len(g.challenges) == 0; i++ {
-		c.pollConnected()
+		c.awaitConnectReply()
 	}
 	if len(g.challenges) != 1 {
 		t.Fatalf("listener got %d challenges (egress malformed=%v)", len(g.challenges), c.egressMalformed)
