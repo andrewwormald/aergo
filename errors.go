@@ -162,6 +162,21 @@ func (e *RegistrationError) Error() string {
 		e.CorrelationID, e.Message, driverErrorCodeName(e.Code), e.Code)
 }
 
+// ChannelEndpointError is reported to the error handler when the driver says the
+// endpoint of a channel this client uses has failed (ErrorCode
+// CHANNEL_ENDPOINT_ERROR), for example a bind that was lost. Mirrors Java's
+// ChannelEndpointException.
+type ChannelEndpointError struct {
+	// StatusIndicatorID is the id of the channel status counter of the failed
+	// endpoint.
+	StatusIndicatorID int32
+	Message           string
+}
+
+func (e *ChannelEndpointError) Error() string {
+	return fmt.Sprintf("channel endpoint error (status indicator %d): %s", e.StatusIndicatorID, e.Message)
+}
+
 // DriverTimeoutError indicates the media driver's heartbeat timestamp is
 // older than the driver timeout, i.e. the driver is dead or unresponsive.
 // Mirrors Java's io.aeron.exceptions.DriverTimeoutException.

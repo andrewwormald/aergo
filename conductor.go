@@ -34,6 +34,11 @@ type Conductor struct {
 	// calls fail fast with fatalErr.
 	terminated atomic.Bool
 
+	// asyncCommands holds the correlation ids of commands that have no reply of
+	// their own (removes) until the driver says they succeeded; an error for one
+	// of them is this client's. Guarded by mu.
+	asyncCommands map[int64]struct{}
+
 	// workMu serialises DoWork and Close, which share the driver broadcast
 	// receiver, the keepalive state and the mapped CnC file. It plays the part
 	// of the client lock in the Java client. DoWork only try-locks it, so a
@@ -445,16 +450,15 @@ func (c *Conductor) doWork() int {
 			}
 		}
 
-		c.proxy.SendClientKeepalive()
+		// A terminated client stops talking to the driver, as Java's does. After
+		// a client timeout the driver has freed the heartbeat counter, and may
+		// have given its slot to another counter, so writing to it would
+		// overwrite that one.
+		if !c.terminated.Load() {
+			c.proxy.SendClientKeepalive()
+			c.updateHeartbeat()
+		}
 		c.reapLingering(now)
-
-		if c.heartbeatCounterId < 0 {
-			c.heartbeatCounterId = FindHeartbeatCounter(
-				c.cnc.CounterMetadata, c.cnc.CounterValues, c.clientID)
-		}
-		if c.heartbeatCounterId >= 0 {
-			UpdateHeartbeatCounter(c.cnc.CounterValues, c.heartbeatCounterId)
-		}
 
 		c.lastKeepaliveNs = now
 	}
@@ -477,6 +481,7 @@ func (c *Conductor) onDriverMessage(msgTypeID int32, buffer []byte, offset, leng
 	case RespOnCounter:
 	case RespOnUnavailableCounter:
 	case RespOnOperationSuccess:
+		c.onOperationSuccess(buffer[offset : offset+length])
 	case RespOnClientTimeout:
 		c.onClientTimeout(buffer[offset : offset+length])
 	default:
@@ -943,14 +948,110 @@ func (c *Conductor) onError(msg []byte) {
 		}
 	}
 
+	// The driver broadcasts every client's errors to every client, so only
+	// act on what concerns this one, as Java's DriverEventsAdapter does: an
+	// error for a command of this client, or (CHANNEL_ENDPOINT_ERROR, whose id
+	// is a status indicator counter id, not a correlation id) for the endpoint
+	// of a channel this client uses.
+	endpointError := errCode == errCodeChannelEndpointError
+	statusID := int32(corrID)
 	err := &RegistrationError{CorrelationID: corrID, Code: errCode, Message: errMsg}
+	ours, affected := false, false
 	c.mu.Lock()
-	if pub := c.publications[corrID]; pub != nil {
+	// An endpoint error's id can only be this client's command while that
+	// command is pending; a finished one is not touched by a counter id.
+	if pub := c.publications[corrID]; pub != nil && (!endpointError || !pub.ready) {
 		pub.err = err
+		ours = true
 	}
-	if sub := c.subscriptions[corrID]; sub != nil {
+	if sub := c.subscriptions[corrID]; sub != nil && (!endpointError || !sub.ready) {
 		sub.err = err
+		ours = true
+	}
+	if _, ok := c.asyncCommands[corrID]; ok {
+		delete(c.asyncCommands, corrID)
+		ours = true
+	}
+	if endpointError {
+		for _, pub := range c.publications {
+			affected = affected || (pub.ready && pub.channelStatusID == statusID)
+		}
+		for _, sub := range c.subscriptions {
+			affected = affected || (sub.ready && sub.channelStatusID == statusID)
+		}
 	}
 	c.mu.Unlock()
-	c.reportErrorAfterWork(err)
+	if ours {
+		c.reportErrorAfterWork(err)
+	}
+	if affected {
+		c.reportErrorAfterWork(&ChannelEndpointError{StatusIndicatorID: statusID, Message: errMsg})
+	}
+}
+
+// errCodeChannelEndpointError is ErrorCode.CHANNEL_ENDPOINT_ERROR.
+const errCodeChannelEndpointError = 4
+
+// onOperationSuccess handles RespOnOperationSuccess: the driver carried out a
+// command that has no reply of its own, such as a remove. Layout: the
+// correlation id of the command, int64 at offset 0.
+func (c *Conductor) onOperationSuccess(msg []byte) {
+	if len(msg) < 8 {
+		return
+	}
+	id := int64(binary.LittleEndian.Uint64(msg[0:]))
+	c.mu.Lock()
+	delete(c.asyncCommands, id)
+	c.mu.Unlock()
+}
+
+// removePublication and removeSubscription send the remove and remember its
+// correlation id: the driver's only answer to a remove that fails is an error
+// with that id (UNKNOWN_PUBLICATION, say), which would otherwise look like some
+// other client's and be dropped. Java tracks them the same way (asyncCommandIdSet).
+func (c *Conductor) removePublication(registrationID int64) {
+	c.trackAsync(c.proxy.RemovePublication(registrationID))
+}
+
+func (c *Conductor) removeSubscription(registrationID int64) {
+	c.trackAsync(c.proxy.RemoveSubscription(registrationID))
+}
+
+func (c *Conductor) trackAsync(id int64) {
+	if id < 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.asyncCommands == nil {
+		c.asyncCommands = make(map[int64]struct{})
+	}
+	c.asyncCommands[id] = struct{}{}
+	c.mu.Unlock()
+}
+
+// updateHeartbeat finds this client's heartbeat counter if it has not yet, and
+// writes the time to it. The caller holds workMu.
+func (c *Conductor) updateHeartbeat() {
+	if c.cnc == nil {
+		return
+	}
+	if c.heartbeatCounterId < 0 {
+		c.heartbeatCounterId = FindHeartbeatCounter(
+			c.cnc.CounterMetadata, c.cnc.CounterValues, c.clientID)
+	}
+	if c.heartbeatCounterId >= 0 {
+		UpdateHeartbeatCounter(c.cnc.CounterValues, c.heartbeatCounterId)
+	}
+}
+
+// tryFindHeartbeatCounter is updateHeartbeat from an Add*: the driver registers
+// the client on its first command, so the counter can be found at once. It
+// takes workMu, which DoWork holds while it touches the same state.
+func (c *Conductor) tryFindHeartbeatCounter() {
+	c.workMu.Lock()
+	defer c.workMu.Unlock()
+	if c.closed.Load() || c.terminated.Load() || c.heartbeatCounterId >= 0 {
+		return
+	}
+	c.updateHeartbeat()
 }

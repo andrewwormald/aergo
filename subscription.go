@@ -217,7 +217,7 @@ func (s *Subscription) Close() {
 			// conductor has told the driver this client is gone, and its CnC
 			// file is unmapped.
 			if s.conductor.proxy != nil && !s.conductor.closed.Load() {
-				s.conductor.proxy.RemoveSubscription(s.registrationID)
+				s.conductor.removeSubscription(s.registrationID)
 			}
 			s.conductor.releaseSubscription(s.registrationID)
 		}

@@ -487,7 +487,12 @@ func (p *Publication) Close() {
 			// A closed conductor has told the driver this client is gone,
 			// and its CnC file is unmapped.
 			if !p.conductor.closed.Load() {
-				p.conductor.proxy.RemovePublication(p.registrationID)
+				// The driver keys each client's link to a publication by the
+				// correlation id of the add that made it. registrationID is the
+				// id of the original add, which every shared publication on the
+				// same channel and stream has in common (Java removes by the
+				// publication's own registrationId, the correlation id).
+				p.conductor.removePublication(p.state.correlationID)
 			}
 			p.conductor.lingerPublicationLog(p.state)
 			p.conductor.forgetPublication(p.state)
