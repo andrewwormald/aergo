@@ -13,11 +13,11 @@ type Aeron struct {
 	conductor *Conductor
 	closed    atomic.Bool
 
-	// The conductor goroutine, unless the client uses the agent invoker.
-	// agentStop is closed to stop it and agentDone when it has stopped. Both
+	// The conductor goroutine, unless WithConductorAgentInvoker is set.
+	// conductorStop is closed to stop it and conductorDone when it has stopped. Both
 	// are nil in invoker mode.
-	agentStop chan struct{}
-	agentDone chan struct{}
+	conductorStop chan struct{}
+	conductorDone chan struct{}
 }
 
 // publicationWaitTimeout is the deadline AddPublication and
@@ -96,14 +96,14 @@ func Connect(opts ...ContextOption) (*Aeron, error) {
 
 	c := &Aeron{conductor: conductor}
 	if !cfg.UseConductorAgentInvoker {
-		c.startConductorAgent(cfg.IdleStrategy)
+		c.startConductor(cfg.IdleStrategy)
 	}
 	return c, nil
 }
 
-func (c *Aeron) startConductorAgent(idle IdleStrategy) {
-	c.agentStop = make(chan struct{})
-	c.agentDone = make(chan struct{})
+func (c *Aeron) startConductor(idle IdleStrategy) {
+	c.conductorStop = make(chan struct{})
+	c.conductorDone = make(chan struct{})
 	go c.runConductor(idle)
 }
 
@@ -112,11 +112,11 @@ var conductorIdleSleep = ConductorIdleSleep
 
 // runConductor is the conductor goroutine: DoWork, then idle, until Close.
 func (c *Aeron) runConductor(idle IdleStrategy) {
-	defer close(c.agentDone)
+	defer close(c.conductorDone)
 	var timer *time.Timer
 	for {
 		select {
-		case <-c.agentStop:
+		case <-c.conductorStop:
 			return
 		default:
 		}
@@ -136,7 +136,7 @@ func (c *Aeron) runConductor(idle IdleStrategy) {
 				timer.Reset(conductorIdleSleep)
 			}
 			select {
-			case <-c.agentStop:
+			case <-c.conductorStop:
 				return
 			case <-timer.C:
 			}
@@ -315,8 +315,8 @@ func (c *Aeron) Close() error {
 	// Stop the goroutine first. Close does not wait for it, as Close may be
 	// called from a handler that runs on it; it stops within one idle period
 	// at most, and finds the conductor closed if it is mid-cycle.
-	if c.agentStop != nil {
-		close(c.agentStop)
+	if c.conductorStop != nil {
+		close(c.conductorStop)
 	}
 	return c.conductor.Close()
 }
