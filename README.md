@@ -83,8 +83,6 @@ func sendAndReceive(dir string) error {
 	deadline := time.Now().Add(5 * time.Second)
 	offered := false
 	for time.Now().Before(deadline) {
-		client.DoWork()
-
 		if !offered {
 			position, err := pub.Offer(message)
 			if err != nil {
@@ -111,7 +109,7 @@ For UDP, use a channel such as `aeron:udp?endpoint=127.0.0.1:40123` and the same
 
 ### Polling, back pressure, and fragments
 
-- Call `Aeron.DoWork()` regularly to drive the client conductor. Call `Subscription.Poll` from one goroutine per subscription. A fragment handler receives a borrowed, read-only view. Copy data before retaining it or passing it to another goroutine.
+- `Connect` starts a conductor goroutine that talks to the driver (replies, new images, keepalives), as Java does by default. It sleeps 16 ms when idle; pass `WithIdleStrategy` to change that. Messages do not go through it: `Offer` and `Poll` use the log buffers directly. To drive the conductor yourself, pass `WithConductorAgentInvoker()` and call `Aeron.DoWork()` about every millisecond. The error and image handlers run on the conductor goroutine, or on the goroutine that calls `DoWork` in that mode, so keep them short. Call `Subscription.Poll` from one goroutine per subscription. A fragment handler receives a borrowed, read-only view. Copy data before retaining it or passing it to another goroutine.
 - `Publication.Offer` returns the new stream position when the message is appended to the publication log. Use an application response or acknowledgement when you need confirmation that the subscriber processed the message.
 - Negative offer results represent Aeron publication statuses. Retry `BackPressured` and `AdminAction` with an idle strategy or backoff, and allow for `NotConnected` while waiting for a subscriber. Handle `Closed` and `MaxPositionExceeded` by retiring the publication.
 - `AddPublication` creates a concurrent publication. Use `AddExclusivePublication` when one goroutine writes to the publication. With either type, `TryClaim` lets you write a single frame directly into the log buffer. Commit or abort every successful claim.
@@ -156,7 +154,7 @@ func listRecordings(ctx context.Context, client *aergo.Aeron) ([]aergo.ArchiveRe
 }
 ```
 
-- While a control request waits for a response, the Archive client drives the conductor. When consuming a replay, call `Aeron.DoWork()` and poll the replay subscription in your loop. Close the subscription when finished and use its replay session ID to stop an active replay.
+- While a control request waits for a response, the Archive client drives the conductor. When consuming a replay, poll the replay subscription in your loop (and call `Aeron.DoWork()` if you use `WithConductorAgentInvoker()`). Close the subscription when finished and use its replay session ID to stop an active replay.
 - `CatchUp` requires a live subscription to the recorded stream. It buffers live fragments separately and switches to the live stream by position when replay catches up. Drive it from one goroutine, use `Merged()` to check when it reaches live, and save `Position()` after processing the corresponding fragments.
 - On an authenticated Archive, set `ArchiveConfig.Credentials` and supply `ChallengeResponder` if the Archive requires a challenge response.
 

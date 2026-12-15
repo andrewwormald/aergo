@@ -338,3 +338,77 @@ func TestLiveDriverOfferNotConnected(t *testing.T) {
 		t.Errorf("offer with no subscriber: %d, %v; want NotConnected", res, err)
 	}
 }
+
+// The default client runs its own conductor goroutine, so a program that only
+// calls Poll still sees new images and is kept alive. The driver here times a
+// client out after 4 s without a keepalive (run-driver.sh), so this runs 6 s
+// without one DoWork call from the test.
+func TestLiveDriverConductorGoroutineKeepsTheClientAlive(t *testing.T) {
+	dir := os.Getenv("AERGO_DRIVER_DIR")
+	if dir == "" {
+		t.Skip("set AERGO_DRIVER_DIR (see testdata/live/run-driver.sh) to run against a real media driver")
+	}
+	a, err := Connect(WithDir(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	sub, err := a.AddSubscription("aeron:ipc", 7101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := a.AddExclusivePublication("aeron:ipc", 7101)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(6 * time.Second) // longer than the driver's client timeout; no DoWork from here
+	if err := a.conductor.FatalError(); err != nil {
+		t.Fatalf("client terminated although the goroutine runs: %v", err)
+	}
+	// The image attached (by the goroutine) and messages flow.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := pub.Offer([]byte("hello")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("could not offer")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	got := 0
+	for end := time.Now().Add(5 * time.Second); got == 0 && time.Now().Before(end); {
+		got += sub.Poll(func([]byte, *Header) {}, 10)
+		time.Sleep(time.Millisecond)
+	}
+	if got == 0 {
+		t.Fatal("subscription received nothing without a DoWork call")
+	}
+}
+
+// With WithConductorAgentInvoker nothing calls DoWork for the caller: left
+// alone, the driver times the client out, which the first DoWork then finds.
+func TestLiveDriverInvokerModeNeedsDoWork(t *testing.T) {
+	dir := os.Getenv("AERGO_DRIVER_DIR")
+	if dir == "" {
+		t.Skip("set AERGO_DRIVER_DIR (see testdata/live/run-driver.sh) to run against a real media driver")
+	}
+	a, err := Connect(WithDir(dir), WithConductorAgentInvoker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if a.agentStop != nil {
+		t.Fatal("a goroutine was started in invoker mode")
+	}
+	// The driver knows a client only after its first command.
+	if _, err := a.AddSubscription("aeron:ipc", 7102); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(6 * time.Second)
+	pump(a, 200*time.Millisecond)
+	if err := a.conductor.FatalError(); err == nil {
+		t.Fatal("the driver did not time out a client that sent no keepalive")
+	}
+}
