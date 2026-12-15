@@ -982,16 +982,20 @@ func TestDoWorkReadsClockOnlyEveryNCallsWhenCallsAreFast(t *testing.T) {
 		t.Fatalf("clockEvery = %d after fast calls, want %d", c.clockEvery, clockEveryNCalls)
 	}
 
-	last := c.lastClockNs
+	// A clock read resets sinceClock. lastClockNs cannot show it: 64 fast calls
+	// can finish inside one tick of the wall clock, so it may not change.
+	if c.sinceClock != 0 {
+		t.Fatalf("sinceClock = %d right after a clock read, want 0", c.sinceClock)
+	}
 	for i := 1; i < clockEveryNCalls; i++ {
 		c.DoWork()
-	}
-	if c.lastClockNs != last {
-		t.Fatalf("clock read before %d calls had passed", clockEveryNCalls)
+		if c.sinceClock == 0 {
+			t.Fatalf("clock read after %d calls, want %d", i, clockEveryNCalls)
+		}
 	}
 	c.DoWork()
-	if c.lastClockNs == last {
-		t.Fatal("clock not read after clockEveryNCalls calls")
+	if c.sinceClock != 0 {
+		t.Fatalf("clock not read after %d calls (sinceClock = %d)", clockEveryNCalls, c.sinceClock)
 	}
 }
 
