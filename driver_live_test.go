@@ -399,7 +399,7 @@ func TestLiveDriverInvokerModeNeedsDoWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if a.agentStop != nil {
+	if a.conductorStop != nil {
 		t.Fatal("a goroutine was started in invoker mode")
 	}
 	// The driver knows a client only after its first command.

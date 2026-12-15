@@ -21,7 +21,7 @@ func (s *countingIdle) Idle(workCount int) {
 func (s *countingIdle) IdleNoWork() { s.Idle(0) }
 func (s *countingIdle) Reset()      {}
 
-func agentFor(t *testing.T) (*Aeron, *Conductor) {
+func conductorFor(t *testing.T) (*Aeron, *Conductor) {
 	t.Helper()
 	c, _ := newInMemConductor(77)
 	return &Aeron{conductor: c}, c
@@ -39,12 +39,12 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 }
 
 // The goroutine calls DoWork over and over, paced by the idle strategy it is given.
-func TestConductorAgentCallsDoWorkPacedByTheIdleStrategy(t *testing.T) {
-	a, c := agentFor(t)
+func TestConductorGoroutineCallsDoWorkPacedByTheIdleStrategy(t *testing.T) {
+	a, c := conductorFor(t)
 	idle := &countingIdle{}
 	before := c.lastKeepaliveNs
-	a.startConductorAgent(idle)
-	defer close(a.agentStop)
+	a.startConductor(idle)
+	defer close(a.conductorStop)
 
 	waitUntil(t, "idle calls", func() bool { return idle.calls.Load() >= 20 })
 	// DoWork ran: its first call sends the keepalive and stamps the time.
@@ -55,18 +55,18 @@ func TestConductorAgentCallsDoWorkPacedByTheIdleStrategy(t *testing.T) {
 
 // With no idle strategy the goroutine sleeps ConductorIdleSleep between idle
 // calls, and Close wakes it at once instead of waiting that out.
-func TestConductorAgentStopsPromptlyFromTheDefaultSleep(t *testing.T) {
+func TestConductorGoroutineStopsPromptlyFromTheDefaultSleep(t *testing.T) {
 	prev := conductorIdleSleep
 	conductorIdleSleep = 5 * time.Second
 	defer func() { conductorIdleSleep = prev }()
-	a, _ := agentFor(t)
-	a.startConductorAgent(nil)
+	a, _ := conductorFor(t)
+	a.startConductor(nil)
 	time.Sleep(50 * time.Millisecond) // now asleep in the long wait
 
 	start := time.Now()
-	close(a.agentStop)
+	close(a.conductorStop)
 	select {
-	case <-a.agentDone:
+	case <-a.conductorDone:
 	case <-time.After(time.Second):
 		t.Fatal("goroutine did not stop")
 	}
@@ -77,13 +77,13 @@ func TestConductorAgentStopsPromptlyFromTheDefaultSleep(t *testing.T) {
 
 // Aeron.Close stops the goroutine and closes the conductor, also from a
 // handler running on the goroutine itself.
-func TestConductorAgentStopsOnCloseAndCloseWorksFromACallback(t *testing.T) {
-	a, c := agentFor(t)
+func TestConductorGoroutineStopsOnCloseAndCloseWorksFromACallback(t *testing.T) {
+	a, c := conductorFor(t)
 	c.afterWork = nil
 	var once sync.Once
 	closed := make(chan error, 1)
 	c.afterWork = append(c.afterWork, func() { once.Do(func() { closed <- a.Close() }) })
-	a.startConductorAgent(nil)
+	a.startConductor(nil)
 
 	select {
 	case err := <-closed:
@@ -94,7 +94,7 @@ func TestConductorAgentStopsOnCloseAndCloseWorksFromACallback(t *testing.T) {
 		t.Fatal("Close called from the goroutine's own callback deadlocked")
 	}
 	select {
-	case <-a.agentDone:
+	case <-a.conductorDone:
 	case <-time.After(time.Second):
 		t.Fatal("goroutine still running after Close")
 	}
@@ -105,15 +105,15 @@ func TestConductorAgentStopsOnCloseAndCloseWorksFromACallback(t *testing.T) {
 
 // A panic in a handler the conductor calls is reported, not allowed to end the
 // goroutine (which would leave the client unanswered and time it out).
-func TestConductorAgentSurvivesAPanicInACallback(t *testing.T) {
-	a, c := agentFor(t)
+func TestConductorGoroutineSurvivesAPanicInACallback(t *testing.T) {
+	a, c := conductorFor(t)
 	var mu sync.Mutex
 	var errs []error
 	c.errorHandler = func(err error) { mu.Lock(); errs = append(errs, err); mu.Unlock() }
 	c.afterWork = append(c.afterWork, func() { panic("boom") })
 	idle := &countingIdle{}
-	a.startConductorAgent(idle)
-	defer close(a.agentStop)
+	a.startConductor(idle)
+	defer close(a.conductorStop)
 
 	waitUntil(t, "the panic to be reported", func() bool {
 		mu.Lock()
