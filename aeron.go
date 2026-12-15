@@ -12,6 +12,12 @@ import (
 type Aeron struct {
 	conductor *Conductor
 	closed    atomic.Bool
+
+	// The conductor goroutine, unless WithConductorAgentInvoker is set.
+	// conductorStop is closed to stop it and conductorDone when it has stopped. Both
+	// are nil in invoker mode.
+	conductorStop chan struct{}
+	conductorDone chan struct{}
 }
 
 // publicationWaitTimeout is the deadline AddPublication and
@@ -48,7 +54,23 @@ func WithErrorHandler(fn func(error)) ContextOption {
 	return func(ctx *Context) { ctx.ErrorHandler = fn }
 }
 
-// NewClient creates a new Aeron client connected to the media driver.
+// WithConductorAgentInvoker makes the caller drive the client: Connect starts
+// no conductor goroutine and the caller must call Aeron.DoWork regularly, from
+// its own loop. It is Java's Context.useConductorAgentInvoker(true). Without it
+// the client runs its conductor on its own goroutine.
+func WithConductorAgentInvoker() ContextOption {
+	return func(ctx *Context) { ctx.UseConductorAgentInvoker = true }
+}
+
+// WithIdleStrategy sets how the conductor goroutine waits between DoWork calls
+// (Java's Context.idleStrategy). The default sleeps ConductorIdleSleep when a
+// call found no work. Ignored with WithConductorAgentInvoker.
+func WithIdleStrategy(s IdleStrategy) ContextOption {
+	return func(ctx *Context) { ctx.IdleStrategy = s }
+}
+
+// Connect connects to the media driver. Unless WithConductorAgentInvoker is
+// given it also starts the conductor goroutine, which Close stops.
 func Connect(opts ...ContextOption) (*Aeron, error) {
 	cfg := DefaultContext()
 	for _, opt := range opts {
@@ -72,7 +94,67 @@ func Connect(opts ...ContextOption) (*Aeron, error) {
 		return nil, err
 	}
 
-	return &Aeron{conductor: conductor}, nil
+	c := &Aeron{conductor: conductor}
+	if !cfg.UseConductorAgentInvoker {
+		c.startConductor(cfg.IdleStrategy)
+	}
+	return c, nil
+}
+
+func (c *Aeron) startConductor(idle IdleStrategy) {
+	c.conductorStop = make(chan struct{})
+	c.conductorDone = make(chan struct{})
+	go c.runConductor(idle)
+}
+
+// conductorIdleSleep is ConductorIdleSleep; a test lengthens it.
+var conductorIdleSleep = ConductorIdleSleep
+
+// runConductor is the conductor goroutine: DoWork, then idle, until Close.
+func (c *Aeron) runConductor(idle IdleStrategy) {
+	defer close(c.conductorDone)
+	var timer *time.Timer
+	for {
+		select {
+		case <-c.conductorStop:
+			return
+		default:
+		}
+		work := c.conductorCycle()
+		if c.conductor.closed.Load() {
+			return
+		}
+		switch {
+		case idle != nil:
+			idle.Idle(work)
+		case work == 0:
+			// Sleep, but wake at once for Close.
+			if timer == nil {
+				timer = time.NewTimer(conductorIdleSleep)
+				defer timer.Stop()
+			} else {
+				timer.Reset(conductorIdleSleep)
+			}
+			select {
+			case <-c.conductorStop:
+				return
+			case <-timer.C:
+			}
+		}
+	}
+}
+
+// conductorCycle is one DoWork. A panic in a handler the client calls from it
+// is reported to the error handler, as Java's AgentRunner reports an exception,
+// and does not end the goroutine: the client would stop answering the driver
+// and be timed out.
+func (c *Aeron) conductorCycle() (work int) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.conductor.reportError(fmt.Errorf("aergo: panic in the conductor: %v", r))
+		}
+	}()
+	return c.conductor.DoWork()
 }
 
 // preAddCheck fails fast before waiting on a driver response: a terminated
@@ -216,7 +298,11 @@ func (c *Aeron) NextCorrelationId() int64 {
 	return c.conductor.proxy.NextCorrelationID()
 }
 
-// DoWork processes driver responses. Call this periodically.
+// DoWork processes driver responses and sends the client's keepalive. With
+// WithConductorAgentInvoker the caller must call it regularly (about every
+// millisecond, and at least every few hundred milliseconds or the driver times
+// the client out). Otherwise the conductor goroutine does, and a call here is
+// harmless: it returns 0 at once while another DoWork is in progress.
 func (c *Aeron) DoWork() int {
 	return c.conductor.DoWork()
 }
@@ -225,6 +311,12 @@ func (c *Aeron) DoWork() int {
 func (c *Aeron) Close() error {
 	if c.closed.Swap(true) {
 		return nil
+	}
+	// Stop the goroutine first. Close does not wait for it, as Close may be
+	// called from a handler that runs on it; it stops within one idle period
+	// at most, and finds the conductor closed if it is mid-cycle.
+	if c.conductorStop != nil {
+		close(c.conductorStop)
 	}
 	return c.conductor.Close()
 }

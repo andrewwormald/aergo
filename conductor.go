@@ -188,7 +188,26 @@ type Context struct {
 	// caller to return to: a driver rejection, a log that cannot be mapped, a
 	// corrupt frame, a driver or client timeout. See WithErrorHandler.
 	ErrorHandler func(error)
+
+	// UseConductorAgentInvoker, when true, starts no conductor goroutine: the
+	// caller drives the client by calling Aeron.DoWork. It is Java's
+	// Aeron.Context.useConductorAgentInvoker. The default is false: Connect
+	// starts a goroutine that calls DoWork, as Java's AgentRunner does.
+	UseConductorAgentInvoker bool
+
+	// IdleStrategy paces the conductor goroutine between DoWork calls. Nil
+	// means sleep ConductorIdleSleep after a call that found no work, as
+	// Java's default (a 16 ms SleepingMillisIdleStrategy) does. Ignored with
+	// UseConductorAgentInvoker.
+	IdleStrategy IdleStrategy
 }
+
+// ConductorIdleSleep is how long the default conductor goroutine sleeps after
+// a DoWork that found nothing to do. It is Java's aeron.client.idle.sleep.duration
+// default. The conductor is not on the path of messages: Offer and Poll read and
+// write the log buffers directly. This only bounds how soon the client sees a
+// new image or a reply from the driver, and the keepalive is sent every 500 ms.
+const ConductorIdleSleep = 16 * time.Millisecond
 
 // DefaultContext returns sensible defaults.
 func DefaultContext() Context {
